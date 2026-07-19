@@ -10,12 +10,18 @@ command = "python3 /home/david/projects/jetem/examples/plugins/mux.py"
 [[plugin]]
 command = "python3 /home/david/projects/jetem/examples/plugins/oops.py"
 
-# AI assistant: Ctrl-A i explains the last command via Claude.
-# Backend (JETEM_AI_BACKEND): "cli" uses your Claude subscription via the
-# `claude` CLI (no key); "api" uses the anthropic SDK (`pip install anthropic`
-# + ANTHROPIC_API_KEY). Default: api if a key is set, else the claude CLI.
+# AI assistant: Ctrl-A i explains the last command, Ctrl-A c suggests one,
+# Ctrl-A m picks the model. Backend = the Claude Agent SDK driving your
+# logged-in `claude` CLI subscription (no API key).
+#
+# Note the interpreter: the SDK can't be pip-installed into a PEP 668 system
+# Python (Debian/Ubuntu), so it lives in its own venv —
+#     python3 -m venv ~/.config/jetem/venv
+#     ~/.config/jetem/venv/bin/pip install claude-agent-sdk
+# and the plugin runs under that venv's python. Every plugin names its own
+# interpreter, so this affects nothing else.
 # [[plugin]]
-# command = "python3 /home/david/projects/jetem/examples/plugins/ai.py"
+# command = "/home/david/.config/jetem/venv/bin/python /home/david/projects/jetem/examples/plugins/ai.py"
 
 # Rich output: Ctrl-A t renders the last command's output (JSON or aligned
 # columns) as a table. Built on the jetem_plugin SDK (sdk/jetem_plugin.py).

@@ -2,84 +2,85 @@
 """AI assistant plugin — explains the last command and chats about it.
 
 Press Ctrl-A i to ask Claude about the most recent command. The answer opens in
-a panel; type a follow-up there and press Enter to continue the conversation.
-Ctrl-A c translates a natural-language request into a shell command.
-Ctrl-A m picks the model (opus / sonnet / haiku / fable, or any id); the default
-is JETEM_AI_MODEL or opus.
+a panel; type a follow-up there and press Enter to continue the conversation
+(follow-ups can be *anything* — the node is a general terminal assistant, not
+only a failure explainer). Ctrl-A c translates a natural-language request into a
+shell command. Ctrl-A m picks the model (opus / sonnet / haiku / fable); the
+default is JETEM_AI_MODEL or opus.
 
-Two backends (set JETEM_AI_BACKEND=cli|api to force one):
-  - "cli": drives the `claude` CLI — uses your Claude subscription, no key. To
-    avoid paying process startup (~7s) on every question, the cli backend keeps a
-    **persistent** `claude` process alive in stream-json mode and pre-warms it at
-    load, so questions answer at model speed instead of cold-start speed.
-  - "api": the `anthropic` SDK (`pip install anthropic` + ANTHROPIC_API_KEY).
-Default: api if ANTHROPIC_API_KEY is set, else the `claude` CLI if present.
+Backend: the **Claude Agent SDK** (`pip install claude-agent-sdk`). It drives
+your already-logged-in `claude` CLI subscription — no API key. We keep exactly
+**one** persistent node (a single `ClaudeSDKClient` session) alive on a
+background asyncio loop and pre-warm it at load, so questions answer at model
+speed instead of paying cold-start latency each time. The SDK is async; the rest
+of the plugin is a synchronous stdin loop, so `Node` bridges the two.
 
-Enable via ~/.config/jetem/plugins.toml:
+If `claude-agent-sdk` isn't installed the plugin still loads — every AI command
+just reports how to install it, rather than crashing.
+
+Installing the SDK: many distributions (Debian/Ubuntu included) mark the system
+Python as "externally managed" (PEP 668), so a plain `pip install` is refused and
+there is no distro package for this — it lives on PyPI only. Give the plugin its
+own virtualenv and point plugins.toml at that interpreter:
+
+    python3 -m venv ~/.config/jetem/venv
+    ~/.config/jetem/venv/bin/pip install claude-agent-sdk
+
+Enable via ~/.config/jetem/plugins.toml — note the interpreter is the venv's:
     [[plugin]]
-    command = "python3 /abs/path/to/examples/plugins/ai.py"
+    command = "~/.config/jetem/venv/bin/python /abs/path/to/examples/plugins/ai.py"
 """
 import os
 import sys
 import json
-import shutil
-import subprocess
+import asyncio
+import platform
 import threading
+from collections import deque
 
-# Models the picker offers (alias -> full id). `_model` may also be any other id.
-MODELS = [
-    ("opus", "claude-opus-4-8"),
-    ("sonnet", "claude-sonnet-4-6"),
-    ("haiku", "claude-haiku-4-5"),
-    ("fable", "claude-fable-5"),
-]
-_ALIASES = dict(MODELS)
+# Models the picker offers, by friendly alias. The Agent SDK / `claude` CLI
+# accept these aliases directly, so we pass the alias straight through.
+MODELS = ["opus", "sonnet", "haiku", "fable"]
 
 
 def _resolve(text):
-    """Map a picker input — a number ('2'), an alias ('sonnet'), or a full id —
-    to a model id. Empty/unknown falls back to opus."""
-    t = (text or "").strip()
+    """Map a picker input — a number ('2') or an alias ('sonnet') — to a model
+    alias. Empty/unknown falls back to opus."""
+    t = (text or "").strip().lower()
     if t.isdigit() and 1 <= int(t) <= len(MODELS):
-        return MODELS[int(t) - 1][1]
-    if not t:
-        return _ALIASES["opus"]
-    return _ALIASES.get(t.lower(), t)  # alias -> id, else treat as a literal id
+        return MODELS[int(t) - 1]
+    if t in MODELS:
+        return t
+    return "opus"
 
 
-def _model_alias(model_id):
-    """Friendly name for a model id, falling back to the id itself."""
-    return next((a for a, mid in MODELS if mid == model_id), model_id)
-
-
-# The active model; overridable at launch with JETEM_AI_MODEL, or at runtime via
-# the Ctrl-A m picker.
+# The active model alias; overridable at launch with JETEM_AI_MODEL, or at
+# runtime via the Ctrl-A m picker.
 _model = _resolve(os.environ.get("JETEM_AI_MODEL", "opus"))
 
 SYSTEM = (
-    "You are a terse shell assistant. Given a command, its output, and exit "
-    "code, explain why it failed and the fix in a few short lines. Answer "
-    "follow-up questions directly, no preamble."
+    "You are a terse assistant embedded in the jetem terminal, for a coding + "
+    "SSH/sysadmin workflow. When shown a command, its output, and exit code, "
+    "explain in a few short lines why it failed and how to fix it. Answer "
+    "follow-up questions directly, with no preamble."
 )
-COMMAND_SYSTEM = (
-    "Translate the user's request into a single shell command for a Linux "
-    "zsh shell. Output ONLY the command line — no explanation, no markdown, "
-    "no backticks, no leading $."
-)
+
+# How many recent commands to feed as context around a failure (the last one is
+# the failing command itself; the rest give the session's arc).
+CONTEXT_BLOCKS = 4
 
 _out_lock = threading.Lock()
 _state_lock = threading.Lock()
-_last = None       # last command_end params
-_convo = []        # [{"role", "content"}] — display + the api backend's history
-_transcript = []   # display lines for the panel
+_last = None                          # most recent command_end params
+_recent = deque(maxlen=CONTEXT_BLOCKS)  # rolling window of command_end params
+_transcript = []                      # display lines for the panel
 _busy = False
-_mode = "chat"     # "chat", "suggest", or "model"
+_mode = "chat"                        # "chat", "suggest", or "model"
 
-# Persistent cli-backend sessions (lazily warmed; see ClaudeSession).
-_session_lock = threading.Lock()
-_active_chat = None     # session for the current explain/chat conversation
-_chat_standby = None    # background-warmed spare, swapped in for a new conversation
-_suggest_session = None # session for NL->command translation
+# The single persistent Claude node (see Node). Created lazily; rebuilt on a
+# model switch. Guarded by _node_lock.
+_node = None
+_node_lock = threading.Lock()
 
 
 def send(obj):
@@ -112,164 +113,153 @@ def show_panel(thinking=False):
     panel("🤖 AI  (type a follow-up, Enter to send)", body)
 
 
-# --- backends ---------------------------------------------------------------
+# --- the node: one persistent Claude session on an asyncio loop --------------
 
-def choose_backend():
-    forced = os.environ.get("JETEM_AI_BACKEND")
-    if forced in ("cli", "api"):
-        return forced
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return "api"
-    if shutil.which("claude"):
-        return "cli"
-    return "api"
-
-
-# Persistent stream-json invocation. --strict-mcp-config skips the user's MCP
-# servers (which dominate startup); stream-json needs --verbose. The system
-# prompt is fixed for the process's lifetime, hence one session per prompt.
-_STREAM_ARGS = [
-    "claude", "-p",
-    "--input-format", "stream-json",
-    "--output-format", "stream-json",
-    "--verbose", "--strict-mcp-config",
-    "--append-system-prompt",
-]
-
-
-class ClaudeSession:
-    """A long-lived `claude` process driven in stream-json mode. Claude keeps the
-    conversation across `.ask()` calls, so the costly startup is paid once (and
-    can be paid ahead of time with `.warm()`), not per question."""
+class Node:
+    """A single long-lived `ClaudeSDKClient` (one `claude` subprocess) driven
+    from a dedicated asyncio event loop on its own thread. The plugin's worker
+    threads call the synchronous `ask()`, which marshals a coroutine onto that
+    loop and blocks for the answer — so the async SDK and our sync stdin loop
+    coexist. Costly startup is paid once (ahead of time via `warm()`)."""
 
     def __init__(self, system, model):
         self._system = system
-        self._model = model  # fixed for this process's lifetime
-        self._proc = None
+        self._model = model
+        self._client = None
+        self._loop = asyncio.new_event_loop()
+        # One query at a time: a single session can't service concurrent turns.
         self._lock = threading.Lock()
+        threading.Thread(target=self._run_loop, daemon=True).start()
 
-    def _spawn(self):
-        return subprocess.Popen(
-            _STREAM_ARGS + [self._system, "--model", self._model],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1,
-        )
+    def _run_loop(self):
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
 
-    def _ensure(self):
-        if self._proc is None or self._proc.poll() is not None:
-            self._proc = self._spawn()
+    def _submit(self, coro):
+        """Run a coroutine on the node's loop from any thread; block for it."""
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+
+    async def _ensure(self):
+        if self._client is None:
+            from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions
+            opts = ClaudeAgentOptions(
+                system_prompt=self._system,
+                model=self._model,
+                allowed_tools=[],          # text-only: no file/bash tools
+                permission_mode="dontAsk",  # deny anything not pre-approved
+            )
+            self._client = ClaudeSDKClient(options=opts)
+            await self._client.connect()
 
     def warm(self):
-        """Start the process now (pay cold start off the hot path)."""
+        """Connect now (pay the cold start off the hot path)."""
         with self._lock:
-            self._ensure()
+            self._submit(self._ensure())
 
     def ask(self, text):
-        """Send one user turn; read events until the turn's result; return it."""
+        """Send one user turn; return Claude's text reply."""
+        from claude_agent_sdk import AssistantMessage, TextBlock
+
+        async def _ask():
+            await self._ensure()
+            await self._client.query(text)
+            parts = []
+            async for msg in self._client.receive_response():
+                if isinstance(msg, AssistantMessage):
+                    for block in msg.content:
+                        if isinstance(block, TextBlock):
+                            parts.append(block.text)
+            return "".join(parts).strip()
+
         with self._lock:
-            self._ensure()
-            self._proc.stdin.write(
-                json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
-            )
-            self._proc.stdin.flush()
-            for line in self._proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                ev = json.loads(line)
-                if ev.get("type") == "result":
-                    if ev.get("subtype") != "success":
-                        raise RuntimeError(ev.get("result") or "claude error")
-                    return (ev.get("result") or "").strip()
-            raise RuntimeError("claude session ended")
+            return self._submit(_ask())
 
     def close(self):
-        with self._lock:
-            if self._proc:
-                try:
-                    self._proc.stdin.close()
-                except Exception:
-                    pass
-                self._proc.terminate()
-                self._proc = None
+        async def _dc():
+            if self._client is not None:
+                await self._client.disconnect()
+        try:
+            self._submit(_dc())
+        except Exception:
+            pass
+        self._loop.call_soon_threadsafe(self._loop.stop)
+
+
+def sdk_available():
+    try:
+        import claude_agent_sdk  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def ensure_node():
+    """The single live node, created on first use."""
+    global _node
+    with _node_lock:
+        if _node is None:
+            _node = Node(SYSTEM, _model)
+        return _node
 
 
 def prewarm():
-    """Pay claude's cold start in the background at load, so the first question is
-    fast. Warms the chat standby and the suggest session concurrently. No-op
-    unless the cli backend is in use."""
-    if choose_backend() != "cli" or not shutil.which("claude"):
+    """Pay the node's cold start in the background at load, so the first
+    question is fast. No-op if the SDK isn't installed."""
+    if not sdk_available():
         return
-    threading.Thread(target=_warm_standby, daemon=True).start()
-    threading.Thread(target=_warm_suggest, args=(None,), daemon=True).start()
+    try:
+        ensure_node().warm()
+    except Exception:
+        pass  # a failed warm just means the first ask pays the cold start
 
 
-def new_chat():
-    """Swap a warm session in for a fresh conversation (matching the per-explain
-    reset), retire the old one, and warm a replacement standby in the background."""
-    global _active_chat, _chat_standby
-    with _session_lock:
-        spare, _chat_standby = _chat_standby, None
-    if spare is None:
-        spare = ClaudeSession(SYSTEM, _model)
-    old, _active_chat = _active_chat, spare
-    if old:
-        old.close()
-    threading.Thread(target=_warm_standby, daemon=True).start()
-    spare.warm()  # in case the standby wasn't ready yet
-    return spare
+def ask_node(text):
+    """Synchronous ask against the single node, with a friendly error if the
+    SDK is missing or the call fails."""
+    if not sdk_available():
+        # Deliberately not "pip install claude-agent-sdk": on a PEP 668 distro
+        # that command fails, which is a dead end for the reader. Name the venv
+        # recipe that actually works instead.
+        return (
+            "(the Claude Agent SDK isn't installed. Run:\n"
+            "    python3 -m venv ~/.config/jetem/venv\n"
+            "    ~/.config/jetem/venv/bin/pip install claude-agent-sdk\n"
+            "then point this plugin's plugins.toml command at\n"
+            "~/.config/jetem/venv/bin/python — see the README.)"
+        )
+    try:
+        return ensure_node().ask(text)
+    except Exception as e:
+        return f"(error: {str(e).splitlines()[0][:160]})"
 
 
-def _warm_standby():
-    global _chat_standby
-    s = ClaudeSession(SYSTEM, _model)
-    s.warm()
-    with _session_lock:
-        _chat_standby = s
+# --- message building --------------------------------------------------------
+
+def _system_line():
+    """A one-line note on the shell + OS so fixes can be distro-specific."""
+    shell = os.path.basename(os.environ.get("SHELL", "sh"))
+    return f"{shell} on {platform.system()} {platform.release()}"
 
 
-def _warm_suggest(old):
-    """Warm a suggest session (retiring `old`, if any), so each translation is
-    independent and the next one is already warm."""
-    global _suggest_session
-    if old:
-        old.close()
-    s = ClaudeSession(COMMAND_SYSTEM, _model)
-    s.warm()
-    with _session_lock:
-        _suggest_session = s
-
-
-def _oneshot(prompt, system):
-    """Stateless `claude -p` fallback (text mode) if a persistent session dies."""
-    claude = shutil.which("claude")
-    if not claude:
-        raise RuntimeError("`claude` CLI not found")
-    proc = subprocess.run(
-        [claude, "-p", prompt, "--append-system-prompt", system, "--strict-mcp-config",
-         "--model", _model],
-        capture_output=True, text=True, timeout=120,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or "claude CLI failed").strip()[:160])
-    return proc.stdout.strip()
-
-
-def _flatten(messages):
-    """Render the message history as a single prompt (for the one-shot fallback)."""
-    out = ""
-    for m in messages:
-        who = "User" if m["role"] == "user" else "Assistant"
-        out += f"{who}: {m['content']}\n\n"
-    return out + "Assistant:"
-
-
-def query_api(messages, system):
-    """The api backend: one Anthropic SDK call (no process; needs a key)."""
-    import anthropic  # ImportError handled by caller
-    client = anthropic.Anthropic()
-    resp = client.messages.create(model=_model, max_tokens=1024, system=system, messages=messages)
-    return "".join(b.text for b in resp.content if b.type == "text").strip()
+def build_explain_prompt(last, recent):
+    """Assemble the explain message from the failing command block plus the
+    prior few blocks (command + exit only) for session context. `recent` is the
+    rolling window (oldest→newest, including `last`)."""
+    lines = [f"System: {_system_line()}", ""]
+    prior = [b for b in recent if b is not last][-(CONTEXT_BLOCKS - 1):]
+    if prior:
+        lines.append("Recent commands:")
+        for b in prior:
+            lines.append(f"$ {b.get('command', '?')}   (exit {b.get('exit_code')})")
+        lines.append("")
+    cmd = last.get("command", "?")
+    code = last.get("exit_code")
+    cwd = last.get("cwd") or "?"
+    output = (last.get("output") or "")[-4000:]
+    lines.append(f"Failing command:\n$ {cmd}   (exit {code}, cwd {cwd})")
+    lines.append("")
+    lines.append(f"Output:\n{output}")
+    return "\n".join(lines)
 
 
 def clean_command(text):
@@ -278,7 +268,6 @@ def clean_command(text):
     if cmd.startswith("```"):
         cmd = cmd.strip("`")
         cmd = cmd.split("\n", 1)[-1] if "\n" in cmd else cmd
-    # First non-empty line, minus a leading prompt char.
     for line in cmd.splitlines():
         line = line.strip()
         if line:
@@ -286,24 +275,13 @@ def clean_command(text):
     return ""
 
 
-def run_turn():
-    """Answer the latest user turn and append it to the transcript."""
+# --- flows -------------------------------------------------------------------
+
+def run_turn(text):
+    """Answer one user turn (already-built prompt) and append it to the panel."""
     global _busy
-    try:
-        if choose_backend() == "cli":
-            user_text = _convo[-1]["content"]
-            try:
-                answer = _active_chat.ask(user_text)
-            except Exception:
-                answer = _oneshot(_flatten(_convo), SYSTEM)  # resilient fallback
-        else:
-            answer = query_api(_convo, SYSTEM)
-    except ImportError:
-        answer = "(error: `pip install anthropic`, or set JETEM_AI_BACKEND=cli)"
-    except Exception as e:
-        answer = f"(error: {str(e).splitlines()[0][:160]})"
+    answer = ask_node(text)
     with _state_lock:
-        _convo.append({"role": "assistant", "content": answer})
         _transcript.append("🤖 " + answer)
         _busy = False
     show_panel()
@@ -313,17 +291,12 @@ def start_explain(ctx):
     global _busy
     cmd = ctx.get("command", "?")
     code = ctx.get("exit_code")
-    cwd = ctx.get("cwd") or "?"
-    output = (ctx.get("output") or "")[-4000:]
-    user = f"$ {cmd}\n(exit {code}, cwd {cwd})\n\n{output}"
     with _state_lock:
-        _convo[:] = [{"role": "user", "content": user}]
+        prompt = build_explain_prompt(ctx, list(_recent))
         _transcript[:] = [f"▸ explain: {cmd}  (exit {code})"]
         _busy = True
-    if choose_backend() == "cli":
-        new_chat()  # a fresh, warm session for this conversation
     show_panel(thinking=True)
-    threading.Thread(target=run_turn, daemon=True).start()
+    threading.Thread(target=run_turn, args=(prompt,), daemon=True).start()
 
 
 def start_followup(text):
@@ -331,11 +304,10 @@ def start_followup(text):
     with _state_lock:
         if _busy:
             return
-        _convo.append({"role": "user", "content": text})
         _transcript.append("you: " + text)
         _busy = True
     show_panel(thinking=True)
-    threading.Thread(target=run_turn, daemon=True).start()
+    threading.Thread(target=run_turn, args=(text,), daemon=True).start()
 
 
 def start_suggest():
@@ -344,61 +316,46 @@ def start_suggest():
     panel("💡 Suggest a command", "Describe what you want to do, then press Enter.", interactive=True)
 
 
+def suggest_worker(request):
+    """Translate NL -> command, paste it at the prompt, close the panel. Steered
+    per-message (strict output) since the single node has a general prompt."""
+    global _mode
+    panel("💡 Suggest a command", f"request: {request}\n\n🤖 finding a command…", interactive=False)
+    prompt = (
+        f"Translate this request into a single shell command for {_system_line()}. "
+        "Output ONLY the command line — no explanation, no markdown, no backticks, "
+        f"no leading $.\n\nRequest: {request}"
+    )
+    raw = ask_node(prompt)
+    cmd = clean_command(raw)
+    _mode = "chat"
+    if cmd and not raw.startswith("("):
+        write_to_pane(cmd)  # inserted at the prompt, not run
+    close_panel()
+
+
 def start_model_picker():
     global _mode
     _mode = "model"
     lines = ["Pick a model (number or name, Enter):", ""]
-    for i, (alias, mid) in enumerate(MODELS, 1):
-        mark = "  (current)" if mid == _model else ""
-        lines.append(f" {i}  {alias:7} {mid}{mark}")
+    for i, alias in enumerate(MODELS, 1):
+        mark = "  (current)" if alias == _model else ""
+        lines.append(f" {i}  {alias}{mark}")
     panel("🤖 Pick a model", "\n".join(lines), interactive=True)
 
 
-def set_model(text):
-    """Switch the active model. Applies to the next conversation/suggest (the
-    in-flight chat keeps its model); re-warms the cli sessions in the background."""
-    global _model
-    _model = _resolve(text)
-    if choose_backend() == "cli" and shutil.which("claude"):
-        with _session_lock:
-            old_suggest = _suggest_session
-        threading.Thread(target=_warm_standby, daemon=True).start()
-        threading.Thread(target=_warm_suggest, args=(old_suggest,), daemon=True).start()
-    notify(f"model: {_model_alias(_model)}")
-
-
 def pick_model(text):
-    """Handle a model-picker submission: switch, reset mode, close the panel."""
-    global _mode
-    set_model(text)
+    """Switch the active model: rebuild the single node with the new model and
+    re-warm it in the background."""
+    global _model, _mode, _node
+    _model = _resolve(text)
+    with _node_lock:
+        old, _node = _node, None
+    if old is not None:
+        threading.Thread(target=old.close, daemon=True).start()
+    threading.Thread(target=prewarm, daemon=True).start()
     _mode = "chat"
-    close_panel()
-
-
-def suggest_worker(request):
-    """Translate NL -> command, paste it at the prompt, close the panel."""
-    global _mode
-    panel("💡 Suggest a command", f"request: {request}\n\n🤖 finding a command…", interactive=False)
-    try:
-        if choose_backend() == "cli":
-            session = _suggest_session
-            try:
-                raw = session.ask(request) if session else _oneshot(request, COMMAND_SYSTEM)
-            except Exception:
-                raw = _oneshot(request, COMMAND_SYSTEM)
-            finally:
-                # Keep each translation independent and the next one warm.
-                threading.Thread(target=_warm_suggest, args=(session,), daemon=True).start()
-        else:
-            raw = query_api([{"role": "user", "content": request}], COMMAND_SYSTEM)
-        cmd = clean_command(raw)
-    except Exception as e:
-        panel("💡 Suggest a command", f"error: {str(e).splitlines()[0][:160]}", interactive=False)
-        _mode = "chat"
-        return
-    _mode = "chat"
-    if cmd:
-        write_to_pane(cmd)  # inserted at the prompt, not run
+    notify(f"model: {_model}")
     close_panel()
 
 
@@ -427,10 +384,13 @@ def handle(msg):
                 "events": ["command_end"],
             },
         })
-        # Pay claude's cold start in the background, so the first question is fast.
+        # Pay the node's cold start now, so the first question is fast.
         threading.Thread(target=prewarm, daemon=True).start()
     elif method == "event/command_end":
-        _last = msg.get("params", {})
+        params = msg.get("params", {})
+        with _state_lock:
+            _last = params
+            _recent.append(params)  # rolling window for failure context
     elif method == "event/panelInput":
         text = msg.get("params", {}).get("text", "").strip()
         if not text:
