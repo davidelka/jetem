@@ -29,11 +29,23 @@ pub struct Grid {
     /// screen, in which case an upward scroll also archives to scrollback.
     scroll_top: usize,
     scroll_bottom: usize,
+    /// Per screen row: did this row *soft-wrap* — run out of width and continue
+    /// on the next row — rather than end with a real newline? Reflow needs this
+    /// to tell one long logical line split across rows from separate lines.
+    wrapped: Vec<bool>,
     /// Lines that have scrolled off the top, oldest at the front.
-    scrollback: VecDeque<Vec<Cell>>,
+    scrollback: VecDeque<Line>,
     max_scrollback: usize,
     /// How many lines we're scrolled up from the live screen (0 = at bottom).
     view_offset: usize,
+}
+
+/// One archived row in scrollback: its cells (at the width it had when it
+/// scrolled off) plus its soft-wrap flag, so reflow can re-join it.
+#[derive(Clone)]
+struct Line {
+    cells: Vec<Cell>,
+    wrapped: bool,
 }
 
 /// Collect a row's chars into a string with trailing blanks trimmed (a terminal
@@ -57,6 +69,7 @@ impl Grid {
             saved_cursor: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
+            wrapped: vec![false; rows],
             scrollback: VecDeque::new(),
             max_scrollback: 1000,
             view_offset: 0,
@@ -89,6 +102,8 @@ impl Grid {
     pub fn print(&mut self, ch: char) {
         // A pending wrap from the previous char takes effect now.
         if self.wrap_pending {
+            // This row ran out of width: remember it continues on the next one.
+            self.wrapped[self.cursor_row] = true;
             self.cursor_col = 0;
             self.line_feed();
             self.wrap_pending = false;
@@ -263,6 +278,10 @@ impl Grid {
             let idx = self.index(row, col);
             self.cells[idx] = blank;
         }
+        // Erasing through the end of the row cuts any soft-wrap continuation.
+        if mode != 1 {
+            self.wrapped[row] = false;
+        }
     }
 
     /// ED — erase in display. mode 0: cursor→end, 1: start→cursor, 2: all.
@@ -277,13 +296,26 @@ impl Grid {
         for cell in &mut self.cells[start..end] {
             *cell = blank;
         }
+        // Rows whose end was erased no longer continue onto the next row.
+        let rows = match mode {
+            1 => 0..self.cursor_row,
+            2 | 3 => 0..self.rows,
+            _ => self.cursor_row..self.rows,
+        };
+        for r in rows {
+            self.wrapped[r] = false;
+        }
     }
 
     /// Archive the top row into scrollback, shift everything up, and blank the
     /// new bottom row.
     fn scroll_up(&mut self) {
         let blank = self.blank();
-        let top: Vec<Cell> = self.cells[0..self.cols].to_vec();
+        let top = Line {
+            cells: self.cells[0..self.cols].to_vec(),
+            wrapped: self.wrapped.remove(0),
+        };
+        self.wrapped.push(false);
         self.scrollback.push_back(top);
         while self.scrollback.len() > self.max_scrollback {
             self.scrollback.pop_front();
@@ -332,6 +364,7 @@ impl Grid {
                 let dst = self.index(row, col);
                 self.cells[dst] = val;
             }
+            self.wrapped[row] = row + n <= bottom && self.wrapped[row + n];
         }
     }
 
@@ -350,6 +383,7 @@ impl Grid {
                 let dst = self.index(row, col);
                 self.cells[dst] = val;
             }
+            self.wrapped[row] = row >= top + n && self.wrapped[row - n];
         }
     }
 
@@ -418,6 +452,7 @@ impl Grid {
     /// when entering the alternate screen).
     pub fn clear(&mut self) {
         self.cells.iter_mut().for_each(|c| *c = Cell::default());
+        self.wrapped.iter_mut().for_each(|w| *w = false);
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.wrap_pending = false;
@@ -456,7 +491,7 @@ impl Grid {
     pub fn all_lines_text(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.total_lines());
         for line in &self.scrollback {
-            out.push(row_text(line.iter().map(|c| c.ch)));
+            out.push(row_text(line.cells.iter().map(|c| c.ch)));
         }
         for r in 0..self.rows {
             out.push(row_text((0..self.cols).map(|c| self.cells[r * self.cols + c].ch)));
@@ -479,16 +514,138 @@ impl Grid {
     pub fn visible_cell(&self, row: usize, col: usize) -> Cell {
         if row < self.view_offset {
             let sb = self.scrollback.len() - self.view_offset + row;
-            self.scrollback[sb].get(col).copied().unwrap_or_default()
+            self.scrollback[sb].cells.get(col).copied().unwrap_or_default()
         } else {
             let live = row - self.view_offset;
             self.cells[live * self.cols + col]
         }
     }
 
-    /// Resize the grid to `new_rows` × `new_cols`, preserving existing content
-    /// anchored top-left and clamping the cursor. No reflow (re-wrapping) yet —
-    /// the shell redraws its prompt on SIGWINCH, which refreshes the live line.
+    /// Resize with **reflow** — what Ghostty/kitty/Alacritty do for the normal
+    /// screen. Rows are re-joined into *logical lines* (consecutive rows linked
+    /// by a soft wrap) across scrollback and screen, then re-wrapped at the new
+    /// width. Narrowing spreads a long line over more rows; widening joins it
+    /// back, so nothing is lost either way. Shrinking the height pushes the top
+    /// rows into scrollback (keeping the cursor's line on screen); growing pulls
+    /// them back. The cursor stays on the same character.
+    ///
+    /// Only for the primary screen: full-screen apps on the alternate screen
+    /// (vim, htop) redraw themselves on SIGWINCH, so they use `resize`.
+    pub fn reflow_resize(&mut self, new_rows: usize, new_cols: usize) {
+        let new_rows = new_rows.max(1);
+        let new_cols = new_cols.max(1);
+        if new_rows == self.rows && new_cols == self.cols {
+            return;
+        }
+        let cols = self.cols;
+        // "Empty" for trimming purposes: a plain space with no styling. A
+        // space with a background color is visible, so it's kept.
+        let is_empty = |c: &Cell| c.ch == ' ' && c.bg == Color::Default && c.attrs == 0;
+
+        // 1. Gather every row, oldest first: scrollback, then the screen down to
+        //    the cursor or the last row with content (rows below both are just
+        //    unused space and must not turn into content).
+        let used = |r: usize| {
+            self.wrapped[r] || !self.cells[r * cols..(r + 1) * cols].iter().all(is_empty)
+        };
+        let last_used = (0..self.rows).rev().find(|&r| used(r)).unwrap_or(0);
+        let keep = last_used.max(self.cursor_row) + 1;
+        let cursor_abs = self.scrollback.len() + self.cursor_row;
+        let mut rows: Vec<(Vec<Cell>, bool)> =
+            self.scrollback.drain(..).map(|l| (l.cells, l.wrapped)).collect();
+        for r in 0..keep {
+            rows.push((self.cells[r * cols..(r + 1) * cols].to_vec(), self.wrapped[r]));
+        }
+
+        // 2. Join soft-wrapped rows into logical lines, and note the cursor as
+        //    (logical line, offset into it) — a position that survives re-wrapping.
+        let mut logical: Vec<Vec<Cell>> = Vec::new();
+        let mut cur: Vec<Cell> = Vec::new();
+        let mut cursor = (0, 0);
+        let mut dangling = false; // last row soft-wrapped into nothing
+        for (i, (mut cells, wrapped)) in rows.into_iter().enumerate() {
+            if i == cursor_abs {
+                cursor = (logical.len(), cur.len() + self.cursor_col);
+            }
+            if wrapped {
+                cur.extend(cells); // a wrapped row is full by definition: keep all of it
+            } else {
+                while cells.last().is_some_and(is_empty) {
+                    cells.pop();
+                }
+                cur.extend(cells);
+                logical.push(std::mem::take(&mut cur));
+            }
+            dangling = wrapped;
+        }
+        if dangling {
+            logical.push(cur);
+        }
+
+        // 3. Re-wrap each logical line at the new width, mapping the cursor.
+        let mut out: Vec<(Vec<Cell>, bool)> = Vec::new();
+        let (mut cur_row, mut cur_col, mut wrap_pending) = (0, 0, false);
+        for (li, line) in logical.iter().enumerate() {
+            let start = out.len();
+            let mut n_rows = line.len().div_ceil(new_cols).max(1);
+            if li == cursor.0 {
+                let mut off = cursor.1;
+                // A pending wrap means the cursor logically sits *after* the char
+                // under it. Keep it pending only if that char still ends a row.
+                if self.wrap_pending {
+                    if off % new_cols == new_cols - 1 {
+                        wrap_pending = true;
+                    } else {
+                        off += 1;
+                    }
+                }
+                n_rows = n_rows.max(off / new_cols + 1);
+                (cur_row, cur_col) = (start + off / new_cols, off % new_cols);
+            }
+            for k in 0..n_rows {
+                let mut row: Vec<Cell> =
+                    line.iter().skip(k * new_cols).take(new_cols).copied().collect();
+                row.resize(new_cols, Cell::default());
+                out.push((row, k + 1 < n_rows));
+            }
+        }
+
+        // 4. The last `new_rows` rows are the screen (never scrolling the cursor
+        //    off the top); everything above becomes scrollback.
+        let top = out.len().saturating_sub(new_rows).min(cur_row);
+        let mut it = out.into_iter();
+        for (cells, wrapped) in it.by_ref().take(top) {
+            self.scrollback.push_back(Line { cells, wrapped });
+        }
+        while self.scrollback.len() > self.max_scrollback {
+            self.scrollback.pop_front();
+        }
+        self.cells = Vec::with_capacity(new_rows * new_cols);
+        self.wrapped = Vec::with_capacity(new_rows);
+        for (cells, wrapped) in it.take(new_rows) {
+            self.cells.extend(cells);
+            self.wrapped.push(wrapped);
+        }
+        self.cells.resize(new_rows * new_cols, Cell::default());
+        self.wrapped.resize(new_rows, false);
+
+        self.rows = new_rows;
+        self.cols = new_cols;
+        self.cursor_row = cur_row - top;
+        self.cursor_col = cur_col;
+        self.wrap_pending = wrap_pending;
+        if let Some((r, c, _, _)) = self.saved_cursor.as_mut() {
+            *r = (*r).min(new_rows - 1);
+            *c = (*c).min(new_cols - 1);
+        }
+        self.view_offset = 0;
+        self.scroll_top = 0;
+        self.scroll_bottom = new_rows - 1;
+    }
+
+    /// Resize by truncation: keep content anchored top-left, drop whatever falls
+    /// outside, clamp the cursor. Used for the alternate screen, whose program
+    /// repaints everything on SIGWINCH; the primary screen uses `reflow_resize`.
     pub fn resize(&mut self, new_rows: usize, new_cols: usize) {
         let new_rows = new_rows.max(1);
         let new_cols = new_cols.max(1);
@@ -507,6 +664,8 @@ impl Grid {
         }
 
         self.cells = next;
+        // Truncation doesn't re-join anything, so the flags just follow rows.
+        self.wrapped.resize(new_rows, false);
         self.rows = new_rows;
         self.cols = new_cols;
         self.cursor_row = self.cursor_row.min(new_rows - 1);
@@ -854,5 +1013,131 @@ mod tests {
         // Reading columns 0..3 of the archived wide line is safe and correct.
         let row0: String = (0..3).map(|c| g.visible_cell(0, c).ch).collect();
         assert_eq!(row0, "www");
+    }
+
+    // --- reflow (re-wrapping on resize) -----------------------------------
+
+    fn type_str(g: &mut Grid, s: &str) {
+        for ch in s.chars() {
+            g.print(ch);
+        }
+    }
+    fn newline(g: &mut Grid) {
+        g.carriage_return();
+        g.line_feed();
+    }
+    /// Scrollback + screen as trimmed lines, with trailing empty lines dropped.
+    fn lines(g: &Grid) -> Vec<String> {
+        let mut v = g.all_lines_text();
+        while v.last().is_some_and(|l| l.is_empty()) {
+            v.pop();
+        }
+        v
+    }
+
+    #[test]
+    fn reflow_shrink_then_grow_restores_content() {
+        // The reported bug: narrowing the window destroyed everything right of
+        // the new edge, so widening it again showed a column of first letters.
+        let mut g = Grid::new(4, 10);
+        type_str(&mut g, "Applications");
+        newline(&mut g);
+        type_str(&mut g, "Desktop");
+        newline(&mut g);
+        g.reflow_resize(4, 1);
+        g.reflow_resize(4, 10);
+        assert_eq!(lines(&g), vec!["Applicatio", "ns", "Desktop"]);
+    }
+
+    #[test]
+    fn reflow_narrow_rewraps_long_line() {
+        let mut g = Grid::new(4, 8);
+        type_str(&mut g, "abcdefgh");
+        newline(&mut g);
+        g.reflow_resize(4, 4);
+        assert_eq!(lines(&g), vec!["abcd", "efgh"]);
+    }
+
+    #[test]
+    fn reflow_widen_joins_soft_wrapped_rows() {
+        let mut g = Grid::new(4, 4);
+        type_str(&mut g, "abcdefg"); // soft-wraps into "abcd" / "efg"
+        g.reflow_resize(4, 8);
+        assert_eq!(lines(&g), vec!["abcdefg"]);
+        assert_eq!((g.cursor_row, g.cursor_col), (0, 7)); // right after the 'g'
+    }
+
+    #[test]
+    fn reflow_keeps_hard_line_breaks() {
+        let mut g = Grid::new(4, 4);
+        type_str(&mut g, "ab");
+        newline(&mut g);
+        type_str(&mut g, "cd");
+        g.reflow_resize(4, 8);
+        assert_eq!(lines(&g), vec!["ab", "cd"]); // a real newline is never joined
+    }
+
+    #[test]
+    fn reflow_cursor_follows_its_character() {
+        let mut g = Grid::new(3, 10);
+        type_str(&mut g, "abcdef"); // cursor at (0, 6)
+        g.reflow_resize(3, 4);
+        assert_eq!((g.cursor_row, g.cursor_col), (1, 2)); // "abcd" / "ef|"
+    }
+
+    #[test]
+    fn reflow_height_shrink_archives_top_and_grow_restores_it() {
+        let mut g = Grid::new(4, 5);
+        for (i, l) in ["l0", "l1", "l2", "l3"].iter().enumerate() {
+            type_str(&mut g, l);
+            if i < 3 {
+                newline(&mut g);
+            }
+        }
+        g.reflow_resize(2, 5);
+        // The cursor's line stays on screen; the top rows go to scrollback.
+        assert_eq!(g.scrollback_len(), 2);
+        assert_eq!((g.cursor_row, g.cursor_col), (1, 2));
+        assert_eq!(lines(&g), vec!["l0", "l1", "l2", "l3"]);
+        g.reflow_resize(4, 5);
+        // Growing pulls history back onto the screen.
+        assert_eq!(g.scrollback_len(), 0);
+        assert_eq!((g.cursor_row, g.cursor_col), (3, 2));
+    }
+
+    #[test]
+    fn reflow_rewraps_scrollback_too() {
+        let mut g = Grid::new(2, 4);
+        type_str(&mut g, "abcdef"); // "abcd" / "ef"
+        newline(&mut g); // scrolls "abcd" into scrollback
+        type_str(&mut g, "x");
+        g.reflow_resize(2, 8);
+        assert_eq!(lines(&g), vec!["abcdef", "x"]);
+    }
+
+    #[test]
+    fn reflow_preserves_pending_wrap_semantics() {
+        // "abcdefgh" exactly fills 8 cols: the cursor sits on 'h', wrap pending.
+        let mut g = Grid::new(3, 8);
+        type_str(&mut g, "abcdefgh");
+        // Narrowed to 4, 'h' still ends a row, so the wrap stays pending and
+        // the next char starts a new row — not a blank row in between.
+        g.reflow_resize(3, 4);
+        g.print('i');
+        assert_eq!(lines(&g), vec!["abcd", "efgh", "i"]);
+        // Widened to 16, 'h' is mid-row: the cursor moves just past it instead.
+        g.reflow_resize(3, 16);
+        assert_eq!(lines(&g), vec!["abcdefghi"]);
+        assert_eq!((g.cursor_row, g.cursor_col), (0, 9));
+    }
+
+    #[test]
+    fn reflow_fresh_screen_keeps_cursor_at_top() {
+        // A new shell with a prompt on row 0 must not get pushed down by a resize.
+        let mut g = Grid::new(10, 20);
+        type_str(&mut g, "$ ");
+        g.reflow_resize(20, 30);
+        assert_eq!((g.cursor_row, g.cursor_col), (0, 2));
+        assert_eq!(g.scrollback_len(), 0);
     }
 }

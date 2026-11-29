@@ -87,7 +87,7 @@ at **M8** (first time there's >1 region) — not earlier, to avoid a one-impleme
 | `main.rs` | Entry: spawn PTY, build shared `Grid`, reader thread (parse → grid → wake loop), run winit app. |
 | `pty.rs` | `Pty`: spawn `$SHELL` on a PTY; `reader()`/`writer()`/`resize()`/`try_wait()`. |
 | `cell.rs` | `Cell { ch, fg, bg, attrs }`, `Color` (Default/Indexed/Rgb), `attr` bit flags. |
-| `grid.rs` | The screen model: cursor, deferred-wrap, erase, scroll, **scrollback + view offset**, cursor visibility. |
+| `grid.rs` | The screen model: cursor, deferred-wrap, erase, scroll, **scrollback + view offset**, cursor visibility, per-row **soft-wrap flags** + `reflow_resize`. |
 | `parser.rs` | `vte::Perform` impl: escape codes → grid ops (cursor moves, SGR colors, erase, `?25` cursor show/hide). |
 | `font.rs` | fontdue load (primary + **fallback fonts** for glyphs the primary lacks, e.g. Hebrew), cell metrics (`cell_w/cell_h/baseline`), cached glyph rasterization. **`FontConfig`** = `~/.config/jetem/font.toml` (path/size/fallbacks; bad primary → default). |
 | `render.rs` | Software painter: 256/truecolor resolve (palette from the `Theme`), alpha `blend`, glyph drawing, `draw_text`/`fill`/`draw_border` UI primitives. |
@@ -147,9 +147,10 @@ app_cursor)` is unit-testable, with `encode_cursor` (CSI ⇄ SS3 by DECCKM) and 
 **Alt on a character** now ESC-prefixes (readline meta, `Alt-f`/`Alt-b`). Sequences named in
 `ansi.rs` (`SS3`/`CSI`, tilde numbers, the F-key tables with the historic 16/22 gaps);
 `keys.rs::key_name` learned `delete`/`insert`/`f1`–`f12` so they're bindable too.
+**M21 (done): resize reflow.** Bug from dogfooding: shrinking the window destroyed everything past the new edge (`Grid::resize` copied only the overlap), so widening back showed a column of first letters; shrinking the height also dropped the bottom rows (cursor + latest output). Fix: each row carries a **soft-wrap flag** (`Grid::wrapped`, and `Line{cells, wrapped}` in scrollback) set in `print` when a deferred wrap fires and kept in sync by scroll/erase/region ops. `Grid::reflow_resize` joins rows into logical lines across scrollback + screen, re-wraps at the new width, maps the cursor by (logical line, offset) incl. pending-wrap, and splits the result into scrollback + screen (height shrink archives the top, grow pulls it back). `Screen::resize` reflows **primary only**; the alt screen keeps truncating `resize` (its app repaints on SIGWINCH). Known limit: an OSC 133 command-start mark taken before a mid-typing resize can go stale.
 Deferred: images (sixel/kitty), inline-in-scrollback rendering, in-process plugin tier (WASM/Rhai), preset-picker UI, RTL/bidi text, font/glyph providers. See `docs/roadmap.md`.
 
-**Repo:** public on GitHub at https://github.com/davidelka/jetem (`main`, ssh remote `origin`). Renamed from "terminal" → "jetem". 101 unit tests passing.
+**Repo:** public on GitHub at https://github.com/davidelka/jetem (`main`, ssh remote `origin`). Renamed from "terminal" → "jetem". 111 unit tests passing.
 
 ## Working conventions
 
@@ -163,7 +164,7 @@ Deferred: images (sixel/kitty), inline-in-scrollback rendering, in-process plugi
   versions; grep `~/.cargo/registry/src/...` rather than guessing).
 - **Milestone-based commits**, only when asked. End commit messages with the
   `Co-Authored-By: Claude Opus 4.8 (1M context)` trailer. Currently committing to `main`.
-- Keep unit tests green (`cargo test`; 101 passing). Add tests for grid/parser/panel/theme/config logic.
+- Keep unit tests green (`cargo test`; 111 passing). Add tests for grid/parser/panel/theme/config logic.
 
 ## Build / test / run
 

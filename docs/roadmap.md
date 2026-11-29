@@ -58,7 +58,7 @@ The event-bus + registries layer is runtime-independent; that's the real design 
 - [x] **M3** window + software render
 - [x] **M4** keyboard input
 - [x] **M5** scrollback, cursor visibility, color polish
-- [x] **M6** window resize (reflow + PTY `SIGWINCH`)
+- [x] **M6** window resize (PTY `SIGWINCH`); real **reflow** (re-wrap on resize, primary screen) landed in **M21**
 - [x] **M7** alternate screen (`?1049h/l`) so vim/tmux/less work
 - [x] **M8** panes / layout (multiplexing) — Surface/compositor seam + Ctrl-A keys
 

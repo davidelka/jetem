@@ -109,9 +109,11 @@ impl Screen {
     }
 
     /// Resize both buffers so a window resize is consistent regardless of which
-    /// is active (e.g. SIGWINCH while inside vim).
+    /// is active (e.g. SIGWINCH while inside vim). The primary screen *reflows*
+    /// (re-wraps lines, nothing lost); the alt screen just truncates, since its
+    /// full-screen program repaints everything on SIGWINCH.
     pub fn resize(&mut self, rows: usize, cols: usize) {
-        self.primary.resize(rows, cols);
+        self.primary.reflow_resize(rows, cols);
         self.alt.resize(rows, cols);
     }
 
@@ -171,5 +173,22 @@ mod tests {
         assert_eq!((screen.rows(), screen.cols()), (4, 6));
         screen.enter_alt();
         assert_eq!((screen.rows(), screen.cols()), (4, 6)); // alt resized too
+    }
+
+    #[test]
+    fn resize_reflows_primary_but_not_alt() {
+        let mut screen = Screen::new(3, 6);
+        type_line(screen.active_mut(), "abcdef");
+        screen.resize(3, 2);
+        screen.resize(3, 6);
+        // Primary: narrowing and widening back loses nothing.
+        assert_eq!(screen.active().all_lines_text()[0], "abcdef");
+
+        screen.enter_alt();
+        type_line(screen.active_mut(), "uvwxyz");
+        screen.resize(3, 2);
+        screen.resize(3, 6);
+        // Alt: truncated — the full-screen app repaints on SIGWINCH anyway.
+        assert_eq!(screen.active().all_lines_text()[0], "uv");
     }
 }
