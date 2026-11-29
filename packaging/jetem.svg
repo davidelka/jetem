@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- jetem app icon: a dark rounded terminal tile with a `>_` prompt. -->
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="#1e1f29"/>
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="none" stroke="#3a3c4e" stroke-width="3"/>
+  <polyline points="34,44 58,64 34,84" fill="none" stroke="#7ee787" stroke-width="10"
+            stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="66" y1="86" x2="94" y2="86" stroke="#e6e6e6" stroke-width="10" stroke-linecap="round"/>
+</svg>

@@ -14,6 +14,11 @@ use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+// Only the X11 trait is imported: the Wayland one has an identically named
+// `with_name`, and importing both would make the call ambiguous. In winit
+// 0.30 both write the same field, so this one call sets the name on either
+// backend (see `resumed`).
+use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{Window, WindowId};
 
 use crate::ansi;
@@ -798,7 +803,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return; // already created (resumed can fire more than once)
         }
+        // `with_name` sets the app's identity for the desktop: the Wayland
+        // `xdg_toplevel` app_id, or the X11 `WM_CLASS`. GNOME matches it to
+        // `jetem.desktop` (whose `StartupWMClass=jetem`), which is what puts
+        // our icon in the dock, groups the windows under it, and lets you pin it.
         let attrs = Window::default_attributes()
+            .with_name("jetem", "jetem")
             .with_title("jetem")
             .with_inner_size(PhysicalSize::new(self.win_w, self.win_h));
 

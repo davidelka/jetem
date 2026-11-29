@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=jetem
+GenericName=Terminal
+Comment=A plugin-first terminal emulator
+# install.sh rewrites Exec to the absolute path of the installed binary.
+Exec=jetem
+Icon=jetem
+Terminal=false
+# Must match the app id the window sets (window.rs `with_name`), so GNOME
+# groups jetem's windows under this launcher.
+StartupWMClass=jetem
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;

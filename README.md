@@ -51,14 +51,28 @@ recall, the plugin host, and the first rich-output renderer. See
 
 ## Build & run
 
-Needs Rust and a display (X11; Wayland via the arboard feature). The font path is
-currently hardcoded to DejaVu Sans Mono.
+Needs Rust and a display (X11 or Wayland). The default font is DejaVu Sans Mono;
+override it in `~/.config/jetem/font.toml` (sample: [`examples/font.toml`](examples/font.toml)).
 
 ```bash
 cargo build      # compile
 cargo test       # unit tests (grid, parser, panel, config, plugin host)
 cargo run        # launch the terminal window
 ```
+
+### Install as a desktop app
+
+```bash
+./install.sh
+```
+
+Builds `--release` and installs, for your user only (no sudo), the binary to
+`~/.local/bin/jetem`, a launcher entry (`jetem.desktop`) and an icon under
+`~/.local/share`, so jetem shows up in your app launcher and groups under its own dock
+icon. Re-run it to update after pulling or changing code; `./install.sh --uninstall`
+removes those three files. Set `PREFIX=/some/dir` to install elsewhere. Your config in
+`~/.config/jetem/` (plugins, theme, keys, font) is never touched — plugins keep loading
+from wherever `plugins.toml` points.
 
 Plugins are opt-in. Copy [`examples/plugins.toml`](examples/plugins.toml) to
 `~/.config/jetem/plugins.toml` and fix the paths, or just **drop an executable into
