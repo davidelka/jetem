@@ -50,6 +50,24 @@ pub enum UserEvent {
 /// Pixels of divider left between panes, and the focus-border thickness.
 const GAP: usize = 2;
 const BORDER: usize = 1;
+/// Gap between the toast box and the window edge, in pixels.
+const TOAST_MARGIN: usize = 8;
+/// Padding inside the toast box, in pixels.
+const TOAST_PAD: usize = 6;
+
+/// Where to draw a `box_w`×`box_h` toast in a `win_w`×`win_h` window: the
+/// top-right corner, unless the cursor's row (`cursor_band` = its pixel rows
+/// `[top, bottom)`) is under it — then the bottom-right corner, so a toast never
+/// covers the line being typed. The width is clamped to fit the window.
+fn toast_rect(win_w: usize, win_h: usize, box_w: usize, box_h: usize, cursor_band: Option<(usize, usize)>) -> Rect {
+    let w = box_w.min(win_w.saturating_sub(2 * TOAST_MARGIN));
+    let x = win_w.saturating_sub(w + TOAST_MARGIN);
+    let top = TOAST_MARGIN;
+    let bottom = win_h.saturating_sub(box_h + TOAST_MARGIN);
+    let covers = |y: usize| cursor_band.is_some_and(|(t, b)| t < y + box_h && b > y);
+    let y = if covers(top) && !covers(bottom) { bottom } else { top };
+    Rect::new(x, y, w, box_h)
+}
 
 #[derive(Clone, Copy)]
 enum FocusDir {
@@ -751,29 +769,42 @@ impl App {
             let text = format!("/{}   {}", search.query(), count);
             render::draw_text(&mut buffer, w as usize, h as usize, &mut self.font, cw, y, &text, self.theme.search.prompt.rgb(), None);
         }
-        // A transient toast (from host/notify) along the bottom for a few
-        // seconds. Multi-line answers (e.g. from the AI plugin) render as a
-        // stack of lines sized to fit. Suppressed while the search bar is up —
-        // both anchor to the bottom, so a lingering toast would hide the search
-        // prompt and make it look like input is stuck.
+        // A transient toast (from host/notify) for a few seconds: a compact box
+        // sized to its text in the top-right corner, hopping to the bottom-right
+        // when the cursor's row is under it (see `toast_rect`) so it never hides
+        // the line being typed. Multi-line answers render as a stack of lines.
+        // Suppressed while the search bar is up, so it can't cover the prompt.
         if let Some((text, at)) = self.toast.as_ref().filter(|_| self.search.is_none()) {
             if at.elapsed().as_secs() < 10 {
-                let (cw, ch) = (self.font.cell_w, self.font.cell_h);
+                let (cw, ch) = (self.font.cell_w.max(1), self.font.cell_h);
                 let lines: Vec<&str> = text.lines().collect();
-                let n = lines.len().max(1);
-                let bar_h = n * ch + 8;
-                let y0 = (h as usize).saturating_sub(bar_h);
-                let bar = Rect::new(0, y0, w as usize, bar_h);
-                render::fill(&mut buffer, w as usize, h as usize, bar, (40, 44, 56));
+                let widest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+                let box_w = widest * cw + 2 * TOAST_PAD;
+                let box_h = lines.len().max(1) * ch + 2 * TOAST_PAD;
+                // The focused pane's cursor row in pixels (none while scrolled
+                // into history, when the cursor isn't on screen).
+                let cursor_band = self.panes.get(&self.focused).and_then(|p| {
+                    let screen = p.screen().lock().unwrap();
+                    let g = screen.active();
+                    (g.view_offset() == 0).then(|| {
+                        let top = p.rect().y + g.cursor_row * ch;
+                        (top, top + ch)
+                    })
+                });
+                let bx = toast_rect(w as usize, h as usize, box_w, box_h, cursor_band);
+                render::fill(&mut buffer, w as usize, h as usize, bx, (40, 44, 56));
+                // Lines longer than a window-clamped box are cut to fit inside it.
+                let max_chars = bx.w.saturating_sub(2 * TOAST_PAD) / cw;
                 for (i, line) in lines.iter().enumerate() {
+                    let shown: String = line.chars().take(max_chars).collect();
                     render::draw_text(
                         &mut buffer,
                         w as usize,
                         h as usize,
                         &mut self.font,
-                        cw,
-                        y0 + 4 + i * ch,
-                        line,
+                        bx.x + TOAST_PAD,
+                        bx.y + TOAST_PAD + i * ch,
+                        &shown,
                         (235, 235, 245),
                         None,
                     );
@@ -1380,6 +1411,31 @@ fn is_modifier_key(event: &KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Toast placement: a compact box in the top-right corner that moves to the
+    // bottom-right when the cursor's row is under it (the reported bug: a
+    // full-width bottom bar hid the prompt you were typing on).
+    #[test]
+    fn toast_sits_top_right_by_default() {
+        assert_eq!(toast_rect(800, 600, 200, 40, None), Rect::new(592, 8, 200, 40));
+    }
+
+    #[test]
+    fn toast_dodges_to_bottom_when_cursor_row_is_under_it() {
+        // Cursor row spans y 10..30, overlapping the top box (8..48).
+        assert_eq!(toast_rect(800, 600, 200, 40, Some((10, 30))), Rect::new(592, 552, 200, 40));
+    }
+
+    #[test]
+    fn toast_stays_top_when_cursor_is_at_the_bottom() {
+        // The usual case: a full screen with the prompt on the last row.
+        assert_eq!(toast_rect(800, 600, 200, 40, Some((580, 600))), Rect::new(592, 8, 200, 40));
+    }
+
+    #[test]
+    fn toast_width_is_clamped_to_the_window() {
+        assert_eq!(toast_rect(100, 600, 500, 40, None), Rect::new(8, 8, 84, 40));
+    }
 
     /// Cursor keys and Home/End must follow DECCKM: the CSI form normally, the
     /// SS3 form once a program (zsh's line editor, vim) turns application mode
