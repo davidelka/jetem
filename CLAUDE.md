@@ -149,7 +149,7 @@ app_cursor)` is unit-testable, with `encode_cursor` (CSI ⇄ SS3 by DECCKM) and 
 `keys.rs::key_name` learned `delete`/`insert`/`f1`–`f12` so they're bindable too.
 Deferred: images (sixel/kitty), inline-in-scrollback rendering, in-process plugin tier (WASM/Rhai), preset-picker UI, RTL/bidi text, font/glyph providers. See `docs/roadmap.md`.
 
-**Repo:** public on GitHub at https://github.com/davidelka/jetem (`main`, ssh remote `origin`). Renamed from "terminal" → "jetem". 95 unit tests passing.
+**Repo:** public on GitHub at https://github.com/davidelka/jetem (`main`, ssh remote `origin`). Renamed from "terminal" → "jetem". 101 unit tests passing.
 
 ## Working conventions
 
@@ -163,7 +163,7 @@ Deferred: images (sixel/kitty), inline-in-scrollback rendering, in-process plugi
   versions; grep `~/.cargo/registry/src/...` rather than guessing).
 - **Milestone-based commits**, only when asked. End commit messages with the
   `Co-Authored-By: Claude Opus 4.8 (1M context)` trailer. Currently committing to `main`.
-- Keep unit tests green (`cargo test`; 95 passing). Add tests for grid/parser/panel/theme/config logic.
+- Keep unit tests green (`cargo test`; 101 passing). Add tests for grid/parser/panel/theme/config logic.
 
 ## Build / test / run
 
