@@ -30,6 +30,13 @@ pub enum MouseTracking {
 /// them, both through the `Screen`'s existing lock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Modes {
+    /// Application cursor keys — DECCKM (`?1`). When set, the cursor keys and
+    /// Home/End send the **SS3** form (`ESC O A`) instead of the normal **CSI**
+    /// form (`ESC [ A`). This is not cosmetic: `TERM=xterm-256color`'s terminfo
+    /// describes the *application* forms (`kcuu1=\EOA`, `khome=\EOH`), and zsh's
+    /// line editor turns the mode on at every prompt (`smkx=\E[?1h\E=`), as do
+    /// vim/less. Emit the wrong form and those keys match nothing and do nothing.
+    pub app_cursor: bool,
     /// Mouse tracking level (`?1000/1002/1003`).
     pub mouse: MouseTracking,
     /// SGR mouse encoding (`?1006`): coordinates as decimal text rather than the

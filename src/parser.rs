@@ -91,6 +91,8 @@ impl Perform for Performer<'_> {
             let mode = params.iter().next().map(|p| p[0]).unwrap_or(0);
             let set = action == 'h';
             match mode {
+                // DECCKM: cursor keys switch between the CSI and SS3 forms.
+                1 => self.screen.modes_mut().app_cursor = set,
                 25 => self.screen.active_mut().set_cursor_visible(set),
                 // 47 / 1047 / 1049 all switch to/from the alternate screen.
                 47 | 1047 | 1049 => {
@@ -295,6 +297,15 @@ mod tests {
         };
         parser.advance(&mut perf, bytes);
         blocks
+    }
+
+    /// DECCKM (`?1`) — set by zsh's line editor and by vim; decides whether the
+    /// cursor keys go out in the CSI or the SS3 form.
+    #[test]
+    fn decckm_toggles_app_cursor() {
+        assert!(!Screen::new(1, 8).modes().app_cursor); // off by default
+        assert!(run(b"\x1b[?1h", 1, 8).modes().app_cursor);
+        assert!(!run(b"\x1b[?1h\x1b[?1l", 1, 8).modes().app_cursor);
     }
 
     #[test]

@@ -1069,10 +1069,14 @@ impl ApplicationHandler<UserEvent> for App {
                 // Any other key snaps the focused pane to the bottom and is sent
                 // on. The shell echoes printable chars back, so no local echo.
                 self.selection = None; // typing clears the highlight
+                let mut app_cursor = false;
                 if let Some(p) = self.panes.get(&self.focused) {
-                    p.screen().lock().unwrap().active_mut().reset_view();
+                    let mut screen = p.screen().lock().unwrap();
+                    screen.active_mut().reset_view();
+                    // DECCKM decides the cursor-key form (see `encode_cursor`).
+                    app_cursor = screen.modes().app_cursor;
                 }
-                if let Some(bytes) = encode_key(&event, self.mods) {
+                if let Some(bytes) = encode_key(&event, self.mods, app_cursor) {
                     if let Some(p) = self.panes.get_mut(&self.focused) {
                         p.write_input(&bytes);
                     }
@@ -1086,8 +1090,124 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// The xterm modifier parameter: a 1-based bitfield sent inside a sequence to
+/// say which modifiers were held. Shift=1, Alt=2, Ctrl=4, summed and offset by
+/// one, so a bare key is `1`, Ctrl alone is `5`, Ctrl+Shift is `6`. Returns
+/// `None` when nothing is held — the caller then emits the short, unmodified
+/// form, which is what programs expect (`ESC[C`, never `ESC[1;1C`).
+fn modifier_param(mods: ModifiersState) -> Option<u8> {
+    let bits = (mods.shift_key() as u8) | ((mods.alt_key() as u8) << 1) | ((mods.control_key() as u8) << 2);
+    (bits != 0).then(|| bits + 1)
+}
+
+/// Encode a cursor-style key: the ones whose form depends on DECCKM.
+///
+/// Three shapes, in precedence order:
+///   * modified  → `CSI 1 ; <param> <letter>`  (always CSI — with a modifier
+///     present, xterm drops the SS3 form entirely; this is the rule that makes
+///     `Ctrl-Left`/`Ctrl-Right` word-motion work in zsh)
+///   * app mode  → `SS3 <letter>`
+///   * otherwise → `CSI <letter>`
+fn encode_cursor(letter: char, mods: ModifiersState, app_cursor: bool) -> Vec<u8> {
+    match modifier_param(mods) {
+        Some(p) => format!("{}1;{}{}", ansi::CSI, p, letter).into_bytes(),
+        None if app_cursor => format!("{}{}", ansi::SS3, letter).into_bytes(),
+        None => format!("{}{}", ansi::CSI, letter).into_bytes(),
+    }
+}
+
+/// Encode a "tilde" key (Insert/Delete/PageUp/PageDown, F5–F12): `CSI <n> ~`,
+/// or `CSI <n> ; <param> ~` when modifiers are held. Unaffected by DECCKM.
+fn encode_tilde(num: u8, mods: ModifiersState) -> Vec<u8> {
+    match modifier_param(mods) {
+        Some(p) => format!("{}{};{}~", ansi::CSI, num, p).into_bytes(),
+        None => format!("{}{}~", ansi::CSI, num).into_bytes(),
+    }
+}
+
+/// The named-key half of [`encode_key`], split out as a pure function so the
+/// encoding rules can be unit-tested without fabricating a winit `KeyEvent`.
+fn encode_named(named: &NamedKey, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
+    // Control bytes: single, unmodified, mode-independent.
+    let plain = match named {
+        NamedKey::Enter => Some(ansi::CR),
+        NamedKey::Backspace => Some(ansi::BACKSPACE),
+        NamedKey::Tab => Some(ansi::TAB),
+        NamedKey::Escape => Some(ansi::ESC),
+        NamedKey::Space => Some(ansi::SPACE),
+        _ => None,
+    };
+    if let Some(b) = plain {
+        return Some(vec![b]);
+    }
+
+    // Cursor keys + Home/End — the DECCKM-sensitive group.
+    let cursor = match named {
+        NamedKey::ArrowUp => Some('A'),
+        NamedKey::ArrowDown => Some('B'),
+        NamedKey::ArrowRight => Some('C'),
+        NamedKey::ArrowLeft => Some('D'),
+        NamedKey::Home => Some('H'),
+        NamedKey::End => Some('F'),
+        _ => None,
+    };
+    if let Some(letter) = cursor {
+        return Some(encode_cursor(letter, mods, app_cursor));
+    }
+
+    // Editing/paging keys — the tilde group.
+    let tilde = match named {
+        NamedKey::Insert => Some(ansi::INSERT_NUM),
+        NamedKey::Delete => Some(ansi::DELETE_NUM),
+        NamedKey::PageUp => Some(ansi::PAGE_UP_NUM),
+        NamedKey::PageDown => Some(ansi::PAGE_DOWN_NUM),
+        _ => None,
+    };
+    if let Some(num) = tilde {
+        return Some(encode_tilde(num, mods));
+    }
+
+    // Function keys: F1–F4 are SS3-with-a-letter, F5–F12 are tilde-with-a-number.
+    if let Some(n) = fn_key_number(named) {
+        if let Some(&(_, letter)) = ansi::FN_SS3.iter().find(|(k, _)| *k == n) {
+            // F1–F4 keep the SS3 form even outside application mode (they have no
+            // CSI counterpart), but gain the CSI form once a modifier is held.
+            return Some(match modifier_param(mods) {
+                Some(p) => format!("{}1;{}{}", ansi::CSI, p, letter).into_bytes(),
+                None => format!("{}{}", ansi::SS3, letter).into_bytes(),
+            });
+        }
+        if let Some(&(_, num)) = ansi::FN_TILDE.iter().find(|(k, _)| *k == n) {
+            return Some(encode_tilde(num, mods));
+        }
+    }
+
+    None
+}
+
+/// Map `NamedKey::F1`…`F12` to 1…12 (winit has no numeric accessor).
+fn fn_key_number(named: &NamedKey) -> Option<u8> {
+    Some(match named {
+        NamedKey::F1 => 1,
+        NamedKey::F2 => 2,
+        NamedKey::F3 => 3,
+        NamedKey::F4 => 4,
+        NamedKey::F5 => 5,
+        NamedKey::F6 => 6,
+        NamedKey::F7 => 7,
+        NamedKey::F8 => 8,
+        NamedKey::F9 => 9,
+        NamedKey::F10 => 10,
+        NamedKey::F11 => 11,
+        NamedKey::F12 => 12,
+        _ => return None,
+    })
+}
+
 /// Translate a key press into the bytes a terminal sends to the shell.
-fn encode_key(event: &KeyEvent, mods: ModifiersState) -> Option<Vec<u8>> {
+///
+/// `app_cursor` is the focused pane's DECCKM state — see [`encode_cursor`].
+fn encode_key(event: &KeyEvent, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
     // Ctrl + letter -> control code (Ctrl+C = 0x03, Ctrl+D = 0x04, …).
     if mods.control_key() {
         if let Key::Character(s) = &event.logical_key {
@@ -1099,22 +1219,18 @@ fn encode_key(event: &KeyEvent, mods: ModifiersState) -> Option<Vec<u8>> {
     }
 
     match &event.logical_key {
-        Key::Named(named) => match named {
-            NamedKey::Enter => Some(vec![ansi::CR]),
-            NamedKey::Backspace => Some(vec![ansi::BACKSPACE]),
-            NamedKey::Tab => Some(vec![ansi::TAB]),
-            NamedKey::Escape => Some(vec![ansi::ESC]),
-            NamedKey::Space => Some(vec![ansi::SPACE]),
-            NamedKey::ArrowUp => Some(ansi::CURSOR_UP.as_bytes().to_vec()),
-            NamedKey::ArrowDown => Some(ansi::CURSOR_DOWN.as_bytes().to_vec()),
-            NamedKey::ArrowRight => Some(ansi::CURSOR_RIGHT.as_bytes().to_vec()),
-            NamedKey::ArrowLeft => Some(ansi::CURSOR_LEFT.as_bytes().to_vec()),
-            NamedKey::Home => Some(ansi::HOME.as_bytes().to_vec()),
-            NamedKey::End => Some(ansi::END.as_bytes().to_vec()),
-            _ => None,
-        },
-        // Printable text (already layout/shift-resolved by winit).
-        Key::Character(s) => Some(s.as_bytes().to_vec()),
+        Key::Named(named) => encode_named(named, mods, app_cursor),
+        // Printable text (already layout/shift-resolved by winit). Alt makes it a
+        // "meta" keypress, which terminals send as ESC followed by the character
+        // — that's how readline's word motions (`Alt-f`, `Alt-b`) arrive.
+        Key::Character(s) => {
+            let mut bytes = Vec::new();
+            if mods.alt_key() {
+                bytes.push(ansi::ESC);
+            }
+            bytes.extend_from_slice(s.as_bytes());
+            Some(bytes)
+        }
         _ => None,
     }
 }
@@ -1254,6 +1370,85 @@ fn is_modifier_key(event: &KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cursor keys and Home/End must follow DECCKM: the CSI form normally, the
+    /// SS3 form once a program (zsh's line editor, vim) turns application mode
+    /// on. Sending the wrong one is why Home/End did nothing at the prompt.
+    #[test]
+    fn cursor_keys_follow_app_cursor_mode() {
+        let none = ModifiersState::empty();
+        assert_eq!(encode_named(&NamedKey::ArrowUp, none, false).unwrap(), b"\x1b[A");
+        assert_eq!(encode_named(&NamedKey::ArrowUp, none, true).unwrap(), b"\x1bOA");
+        assert_eq!(encode_named(&NamedKey::Home, none, false).unwrap(), b"\x1b[H");
+        assert_eq!(encode_named(&NamedKey::Home, none, true).unwrap(), b"\x1bOH");
+        assert_eq!(encode_named(&NamedKey::End, none, true).unwrap(), b"\x1bOF");
+    }
+
+    /// The editing/paging keys are numbered, and — unlike the cursor keys —
+    /// identical in both modes.
+    #[test]
+    fn tilde_keys_encode_and_ignore_app_cursor() {
+        let none = ModifiersState::empty();
+        assert_eq!(encode_named(&NamedKey::Delete, none, false).unwrap(), b"\x1b[3~");
+        assert_eq!(encode_named(&NamedKey::Delete, none, true).unwrap(), b"\x1b[3~");
+        assert_eq!(encode_named(&NamedKey::Insert, none, false).unwrap(), b"\x1b[2~");
+        assert_eq!(encode_named(&NamedKey::PageUp, none, false).unwrap(), b"\x1b[5~");
+        assert_eq!(encode_named(&NamedKey::PageDown, none, true).unwrap(), b"\x1b[6~");
+    }
+
+    /// With a modifier held, both groups take the CSI form with a parameter —
+    /// even the cursor keys in application mode. This is what carries
+    /// `Ctrl-Left`/`Ctrl-Right` word motion to the shell.
+    #[test]
+    fn modifiers_add_the_xterm_parameter() {
+        // Ctrl = bit 4, +1 => 5.
+        assert_eq!(
+            encode_named(&NamedKey::ArrowRight, ModifiersState::CONTROL, false).unwrap(),
+            b"\x1b[1;5C"
+        );
+        // Application mode does not survive a modifier: still CSI, not SS3.
+        assert_eq!(
+            encode_named(&NamedKey::ArrowRight, ModifiersState::CONTROL, true).unwrap(),
+            b"\x1b[1;5C"
+        );
+        // Shift = bit 1, +1 => 2, on a tilde key.
+        assert_eq!(
+            encode_named(&NamedKey::Delete, ModifiersState::SHIFT, false).unwrap(),
+            b"\x1b[3;2~"
+        );
+        // Ctrl+Shift = 1|4 = 5, +1 => 6.
+        assert_eq!(
+            encode_named(
+                &NamedKey::ArrowLeft,
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+                false
+            )
+            .unwrap(),
+            b"\x1b[1;6D"
+        );
+    }
+
+    /// F1–F4 use SS3 letters; F5–F12 are tilde-numbered with the historic gaps
+    /// (no 16, no 22).
+    #[test]
+    fn function_keys_split_across_two_forms() {
+        let none = ModifiersState::empty();
+        assert_eq!(encode_named(&NamedKey::F1, none, false).unwrap(), b"\x1bOP");
+        assert_eq!(encode_named(&NamedKey::F4, none, false).unwrap(), b"\x1bOS");
+        assert_eq!(encode_named(&NamedKey::F5, none, false).unwrap(), b"\x1b[15~");
+        assert_eq!(encode_named(&NamedKey::F6, none, false).unwrap(), b"\x1b[17~");
+        assert_eq!(encode_named(&NamedKey::F11, none, false).unwrap(), b"\x1b[23~");
+        assert_eq!(encode_named(&NamedKey::F12, none, false).unwrap(), b"\x1b[24~");
+    }
+
+    /// Single control bytes stay single control bytes.
+    #[test]
+    fn plain_control_keys_are_unchanged() {
+        let none = ModifiersState::empty();
+        assert_eq!(encode_named(&NamedKey::Enter, none, true).unwrap(), vec![b'\r']);
+        assert_eq!(encode_named(&NamedKey::Backspace, none, false).unwrap(), vec![0x7f]);
+        assert_eq!(encode_named(&NamedKey::Escape, none, false).unwrap(), vec![0x1b]);
+    }
 
     #[test]
     fn sgr_mouse_encoding() {

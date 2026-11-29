@@ -76,9 +76,11 @@ The event-bus + registries layer is runtime-independent; that's the real design 
 
 ### Plugins (dogfood the host)
 - [x] AI assistant (`examples/plugins/ai.py`) — `Ctrl-A i` explains the last command via
-  Claude (`claude-opus-4-8`), shown as a multi-line toast. Subscribes to `command_end`,
-  invokes asynchronously. Two backends (`JETEM_AI_BACKEND`): **cli** (Claude
-  subscription via the `claude` CLI, no key) or **api** (`anthropic` SDK + key).
+  Claude, shown in a panel. Subscribes to `command_end`, invokes asynchronously. Backend =
+  the **Claude Agent SDK** (`pip install claude-agent-sdk`) driving the logged-in `claude`
+  CLI subscription (no key). One persistent node (`ClaudeSDKClient` on a background asyncio
+  loop, pre-warmed); `explain` feeds the failing command block + prior few blocks (rolling
+  `deque`) + shell/OS line.
 - [~] **M11 Rich / structured output renderers** — *tables done*: `host/showTable` +
   `TextPanel` table mode (core primitive: aligned, zebra-striped, TSV copy), driven by
   `examples/plugins/richout.py` (`Ctrl-A t` — detects JSON or whitespace-aligned columns;
@@ -95,6 +97,12 @@ The event-bus + registries layer is runtime-independent; that's the real design 
   (`Ctrl-A y` cycle, `Ctrl-A p` bg-flip). Custom symbols/glyphs still need the in-process tier.
 
 ### Cross-cutting / later
+- [x] **M20 Special-key input fidelity** — `Delete`/`Insert`/`PageUp`/`PageDown`/F1–F12
+  were silently dropped by `encode_key`, and Home/End sent the CSI form while
+  `xterm-256color` terminfo advertises SS3. Root cause of the latter: **DECCKM** (`?1`)
+  was unimplemented, so cursor keys were also wrong inside vim/less. Added
+  `Modes::app_cursor`, a pure testable `encode_named`, xterm **modifier parameters**
+  (`CSI 1;5C` — Ctrl-arrow word motion), and ESC-prefixing for `Alt`+char.
 - [x] **M19 Config-driven keybindings** — a unified binding table (`plugin::Registry`:
   canonical chord → `Core(action)` | `Plugin{command}`) so `~/.config/jetem/keys.toml`
   remaps the prefix, the core actions, and plugin commands (by id). Precedence:

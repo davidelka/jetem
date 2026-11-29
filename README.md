@@ -62,8 +62,23 @@ cargo run        # launch the terminal window
 
 Plugins are opt-in. Copy [`examples/plugins.toml`](examples/plugins.toml) to
 `~/.config/jetem/plugins.toml` and fix the paths, or just **drop an executable into
-`~/.config/jetem/plugins/`** and it loads automatically. The `ai.py` plugin needs the
-`claude` CLI (or `pip install anthropic` + `ANTHROPIC_API_KEY`).
+`~/.config/jetem/plugins/`** and it loads automatically.
+
+The `ai.py` plugin needs the Claude Agent SDK plus a logged-in `claude` CLI (no API
+key). Most distributions mark the system Python as externally managed (PEP 668), so
+`pip install` is refused and there's no distro package — give the plugin its own venv:
+
+```bash
+python3 -m venv ~/.config/jetem/venv
+~/.config/jetem/venv/bin/pip install claude-agent-sdk
+```
+
+then point its `plugins.toml` entry at that interpreter (each plugin names its own):
+
+```toml
+[[plugin]]
+command = "/home/you/.config/jetem/venv/bin/python /path/to/jetem/examples/plugins/ai.py"
+```
 
 **Theming:** colors are configurable — copy [`examples/theme.toml`](examples/theme.toml)
 to `~/.config/jetem/theme.toml` and override any subset (hex strings; anything you omit
@@ -121,6 +136,8 @@ actions, and any plugin command — via `~/.config/jetem/keys.toml` (sample: `ex
 | `Ctrl-Shift-C` | copy (panel selection → recall output → mouse selection) |
 | `Ctrl-Shift-V` | paste into the focused pane |
 | `Shift-PageUp` / `Shift-PageDown` | scroll the focused pane's scrollback |
+| `Home` / `End` / `Delete` / `Insert` / `PageUp` / `PageDown` / `F1`–`F12` | sent to the program (application-cursor aware) |
+| `Ctrl`/`Alt` + arrows, `Alt` + letter | modified keys — e.g. word motion in the shell |
 | mouse wheel | scroll scrollback (3 lines/notch) |
 | mouse drag (left) | select text |
 
