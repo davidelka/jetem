@@ -79,21 +79,110 @@ def _json_node(label, value):
 
 
 def _try_table(text):
-    """Whitespace-aligned columns (df, docker ps, kubectl get, …): columns are
-    separated by runs of 2+ spaces, and the first line is the header."""
-    lines = [l for l in text.splitlines() if l.strip()]
-    if len(lines) < 2:
+    """Aligned columns (df, ps, docker ps, kubectl get, …) -> a table."""
+    parsed = parse_columns(text)
+    if parsed is None:
         return False
-    split = [re.split(r"\s{2,}", l.strip()) for l in lines]
-    ncols = len(split[0])
-    if ncols < 2:
-        return False
-    # Require most rows to share the header's column count (else it's prose).
-    if sum(1 for r in split if len(r) == ncols) < max(2, len(split) // 2):
-        return False
-    rows = [(r + [""] * ncols)[:ncols] for r in split[1:MAX_ROWS + 1]]
-    plug.show_table("▦ table", split[0], rows)
+    headers, rows = parsed
+    plug.show_table("▦ table", headers, rows[:MAX_ROWS])
     return True
+
+
+def parse_columns(text):
+    """Split column-aligned output into (headers, rows), or None if it isn't.
+
+    Tools like `df`, `ps` and `free` lay their output on a character grid, and
+    their headers often separate columns with a *single* space ("Used Avail
+    Use%"), so splitting lines on runs of spaces can't work. Instead:
+
+    1. **The header proposes the boundaries.** Each gap between two header
+       words may be a column boundary; within the gap we pick the position the
+       fewest data rows "cross" (have a non-space at). It's a real boundary if
+       at most a third of the rows cross it. Not zero: `ps` lets a too-wide
+       value (a 7-digit VSZ) overflow its column and shift the rest of that
+       row, so a minority of rows legitimately cross real boundaries.
+    2. **Words, not slices.** Each word of a row goes to the column whose
+       header it sits under (else the column it overlaps most), so a shifted
+       row still lands in the right cells, and spaces inside a cell
+       ("/sbin/init splash") are kept.
+    3. **Clean-up.** A column no row ever uses was a space *inside* a header
+       ("Mounted on" when every path is short): fold it back into its
+       neighbour. Data left of the first header word (`free`'s "Mem:") gets an
+       unnamed first column.
+    """
+    lines = []
+    for raw in text.expandtabs().splitlines():
+        line = raw.rstrip()
+        # Skip blank lines and zsh's partial-line marker: when output doesn't
+        # end in a newline, zsh prints `%` + padding, which gets captured into
+        # the command block along with the real output.
+        if line and line != "%":
+            lines.append(line)
+    if len(lines) < 2:
+        return None
+    header, data = lines[0], lines[1:]
+    words = [m.span() for m in re.finditer(r"\S+", header)]
+
+    def crossing(i):
+        return sum(1 for l in data if i < len(l) and l[i] != " ")
+
+    bounds = []
+    # An unnamed leading column: a fully blank position left of the first
+    # header word with row text before it (`free`'s "Mem:" / "Swap:").
+    lead = [p for p in range(1, words[0][0])
+            if crossing(p) == 0 and any(l[:p].strip() for l in data)]
+    if lead:
+        bounds.append(lead[-1])
+    for (_, end), (nxt, _) in zip(words, words[1:]):
+        gap = range(end, nxt)
+        best = min(gap, key=crossing)
+        if crossing(best) * 3 <= len(data):
+            bounds.append(best)
+    cols = list(zip([0] + bounds, bounds + [10**9]))
+    if len(cols) < 2:
+        return None
+
+    def extent(a, b):
+        """[first, last+1) of the header text within a column, or None."""
+        seg = header[a:b]
+        if not seg.strip():
+            return None
+        lpad = len(seg) - len(seg.lstrip())
+        return (a + lpad, a + len(seg.rstrip()))
+
+    exts = [extent(a, b) for a, b in cols]
+
+    def overlap(x, y, span):
+        return 0 if span is None else max(0, min(y, span[1]) - max(x, span[0]))
+
+    def cells(line):
+        out = [[] for _ in cols]
+        for m in re.finditer(r"\S+", line):
+            x, y = m.span()
+            k = max(range(len(cols)),
+                    key=lambda k: (overlap(x, y, exts[k]), overlap(x, y, cols[k])))
+            out[k].append(m.group())
+        return out
+
+    rows = [cells(l) for l in data]
+    heads = [header[a:b].strip() for a, b in cols]
+
+    # Fold never-used columns into their left neighbour (or right, if first).
+    # Either way the next column to check slides into index `k`.
+    k = 0
+    while k < len(heads):
+        if len(heads) > 1 and not any(r[k] for r in rows):
+            j = k - 1 if k > 0 else k + 1
+            pair = (heads[j], heads[k]) if j < k else (heads[k], heads[j])
+            heads[j] = " ".join(h for h in pair if h)
+            del heads[k]
+            for r in rows:
+                del r[k]
+        else:
+            k += 1
+    if len(heads) < 2:
+        return None
+    return heads, [[" ".join(c) for c in r] for r in rows]
 
 
 def _scalar(v):

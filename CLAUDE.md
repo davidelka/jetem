@@ -171,6 +171,7 @@ Deferred: images (sixel/kitty), inline-in-scrollback rendering, in-process plugi
 ```bash
 cargo build          # compile
 cargo test           # unit tests (grid + parser)
+python3 -m unittest discover -s examples/plugins   # plugin tests (richout column detection)
 cargo run            # launch the terminal window (needs a display; X11 here)
 ```
 
