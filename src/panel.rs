@@ -40,6 +40,9 @@ pub struct TextPanel {
     // when set, the panel renders as a foldable tree; `lines` holds the currently
     // visible rows (recomputed on fold/cursor changes by `sync_tree`).
     tree: Option<TreeData>,
+    // How many body rows fit: `MAX_ROWS`, lowered by `fit_height` when the
+    // window is too short to show them all.
+    max_rows: usize,
 }
 
 /// Raw table data, kept for TSV copy and header/zebra styling in `draw`.
@@ -77,6 +80,7 @@ impl TextPanel {
             input: String::new(),
             table: None,
             tree: None,
+            max_rows: MAX_ROWS,
         }
     }
 
@@ -105,6 +109,7 @@ impl TextPanel {
             input: String::new(),
             table: Some(TableMeta { headers, rows }),
             tree: None,
+            max_rows: MAX_ROWS,
         }
     }
 
@@ -124,6 +129,7 @@ impl TextPanel {
             input: String::new(),
             table: None,
             tree: Some(TreeData { nodes, cursor: 0 }),
+            max_rows: MAX_ROWS,
         };
         p.sync_tree();
         // Size the panel to the widest (fully expanded) row.
@@ -197,7 +203,41 @@ impl TextPanel {
     }
 
     fn visible_rows(&self) -> usize {
-        MAX_ROWS.min(self.lines.len()).max(1)
+        self.max_rows.min(self.lines.len()).max(1)
+    }
+
+    /// Shrink the body to what fits in a window `win_h` pixels tall (cell height
+    /// `ch`), never above `MAX_ROWS` or below one row. Called before every draw,
+    /// so a small or resized window still shows the whole panel, and scrolling
+    /// (which clamps against `visible_rows`) can reach the last line.
+    pub fn fit_height(&mut self, win_h: usize, ch: usize) {
+        let ch = ch.max(1);
+        // Everything that isn't body: title + footer rows, the half-row gap
+        // under the title, the inner padding, and a PAD margin above and below.
+        let chrome = self.chrome_h(ch) + PAD * 2;
+        self.max_rows = (win_h.saturating_sub(chrome) / ch).clamp(1, MAX_ROWS);
+        self.scroll(0); // re-clamp: fewer rows means a larger max scroll, never smaller
+        if self.tree.is_some() {
+            self.sync_tree(); // keep the tree cursor on screen
+        }
+    }
+
+    /// Height of the panel minus its body rows: title row + the half-row gap
+    /// below it, the footer row (plus the input row when interactive), and
+    /// the inner padding.
+    fn chrome_h(&self, ch: usize) -> usize {
+        let extra = if self.interactive { 1 } else { 0 };
+        (2 + extra) * ch + ch / 2 + PAD * 2
+    }
+
+    /// A mouse-wheel notch: moves the cursor in a tree (so the highlighted row
+    /// follows the wheel and stays foldable), scrolls the text otherwise.
+    pub fn wheel(&mut self, lines: isize) {
+        if self.is_tree() {
+            self.tree_move(lines);
+        } else {
+            self.scroll(lines);
+        }
     }
 
     pub fn page(&self) -> isize {
@@ -228,12 +268,12 @@ impl TextPanel {
 
     // --- selection --------------------------------------------------------
 
-    fn geo(&self, w: usize, h: usize, font: &Font) -> Geo {
-        let (cw, ch) = (font.cell_w, font.cell_h);
+    /// Panel geometry for a `w`×`h` window with `cw`×`ch` cells. Pure (no
+    /// `Font`) so it can be unit-tested.
+    fn geo(&self, w: usize, h: usize, cw: usize, ch: usize) -> Geo {
         let rows = self.visible_rows();
-        let extra = if self.interactive { 1 } else { 0 };
         let panel_w = self.cols * cw + PAD * 2;
-        let panel_h = (rows + 2 + extra) * ch + PAD * 2;
+        let panel_h = rows * ch + self.chrome_h(ch);
         let px = w.saturating_sub(panel_w) / 2;
         let py = h.saturating_sub(panel_h) / 3;
         Geo {
@@ -248,7 +288,7 @@ impl TextPanel {
 
     /// Map a pixel to a (line, col) within the body, if it's over the text.
     pub fn cell_at(&self, px: f64, py: f64, w: usize, h: usize, font: &Font) -> Option<(usize, usize)> {
-        let g = self.geo(w, h, font);
+        let g = self.geo(w, h, font.cell_w, font.cell_h);
         let (px, py) = (px as usize, py as usize);
         if px < g.content_x || py < g.content_y {
             return None;
@@ -324,7 +364,7 @@ impl TextPanel {
 
     pub fn draw(&self, buf: &mut [u32], w: usize, h: usize, font: &mut Font, theme: &Theme) {
         let p = &theme.panel;
-        let g = self.geo(w, h, font);
+        let g = self.geo(w, h, font.cell_w, font.cell_h);
         render::fill(buf, w, h, g.rect, p.bg.rgb());
         render::draw_border(buf, w, h, g.rect, p.border.packed(), 1);
 
@@ -610,5 +650,61 @@ mod tests {
 
         p.tree_toggle(); // expand b again
         assert_eq!(p.lines.len(), 4);
+    }
+
+    fn numbered(n: usize) -> TextPanel {
+        let body = (0..n).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        panel(&body)
+    }
+
+    // A window that's too short for 22 rows: the panel must shrink to fit, and
+    // scrolling must still reach the very last line (it used to stop 22 rows
+    // short of it, with the bottom of the panel drawn off-window).
+    #[test]
+    fn fit_height_shrinks_rows_and_scroll_reaches_the_end() {
+        let mut p = numbered(50);
+        let (cw, ch) = (8, 16);
+        let win_h = 200; // room for only a handful of rows
+        p.fit_height(win_h, ch);
+        let g = p.geo(800, win_h, cw, ch);
+        assert!(g.rows < MAX_ROWS);
+        assert!(g.rect.y + g.rect.h <= win_h, "panel must fit inside the window");
+        p.scroll(1000);
+        assert_eq!(p.scroll + g.rows, 50, "last visible row is the last line");
+    }
+
+    #[test]
+    fn fit_height_never_goes_below_one_row() {
+        let mut p = numbered(50);
+        p.fit_height(10, 16);
+        assert_eq!(p.visible_rows(), 1);
+    }
+
+    // The footer (hint / input line) must start below the last body row, not
+    // overlap the bottom half of it.
+    #[test]
+    fn footer_does_not_overlap_last_body_row() {
+        for interactive in [false, true] {
+            let mut p = numbered(50);
+            p.interactive = interactive;
+            let g = p.geo(800, 2000, 8, 16);
+            let body_end = g.content_y + g.rows * g.ch;
+            let footer_y = g.rect.y + g.rect.h - PAD - g.ch;
+            assert!(footer_y >= body_end, "interactive={interactive}: footer {footer_y} < body end {body_end}");
+        }
+    }
+
+    #[test]
+    fn wheel_scrolls_text_and_moves_tree_cursor() {
+        let mut p = numbered(50);
+        p.wheel(3);
+        assert_eq!(p.scroll, 3);
+        p.wheel(-10);
+        assert_eq!(p.scroll, 0);
+
+        let nodes = vec![node(0, "root", true), node(1, "a", false), node(1, "b", false)];
+        let mut t = TextPanel::new_tree("t".into(), nodes, 40, 0);
+        t.wheel(2);
+        assert_eq!(t.tree.as_ref().unwrap().cursor, 2);
     }
 }

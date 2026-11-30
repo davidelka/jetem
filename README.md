@@ -158,7 +158,7 @@ actions, and any plugin command — via `~/.config/jetem/keys.toml` (sample: `ex
 **In the recall overlay** (`Ctrl-A r`): type to filter · `↑`/`↓` move · `Enter` insert
 the selected command (doesn't run it) · `Ctrl-Shift-C` copy its output · `Esc` close.
 
-**In a panel** (`Ctrl-A t`): `↑`/`↓` scroll (or move node in a tree) · `→`/`←` expand/collapse
+**In a panel** (`Ctrl-A t`): `↑`/`↓` or mouse wheel scroll (or move node in a tree) · drag to select · `→`/`←` expand/collapse
 · `Enter`/`Space` toggle fold · `PageUp`/`PageDown` page · `Ctrl-Shift-C` copy (table → TSV) ·
 `q`/`Esc` close.
 

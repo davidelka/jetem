@@ -69,6 +69,19 @@ fn toast_rect(win_w: usize, win_h: usize, box_w: usize, box_h: usize, cursor_ban
     Rect::new(x, y, w, box_h)
 }
 
+/// The toast text after a copy attempt. `result` is `None` when there's no
+/// clipboard at all (arboard couldn't connect at startup).
+fn copy_toast(text: &str, result: Option<Result<(), arboard::Error>>) -> String {
+    match result {
+        Some(Ok(())) => {
+            let n = text.chars().count();
+            format!("Copied {n} char{}", if n == 1 { "" } else { "s" })
+        }
+        Some(Err(e)) => format!("Copy failed: {e}"),
+        None => "Copy failed: no clipboard available".to_string(),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FocusDir {
     Left,
@@ -436,13 +449,16 @@ impl App {
         None
     }
 
-    /// Put text on the system clipboard (no-op if empty or unavailable).
+    /// Put text on the system clipboard and say so in a toast: a successful copy
+    /// is otherwise invisible, and indistinguishable from a copy that did nothing.
     fn set_clipboard(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
-        if let Some(cb) = &mut self.clipboard {
-            let _ = cb.set_text(text);
+        let msg = copy_toast(&text, self.clipboard.as_mut().map(|cb| cb.set_text(text.clone())));
+        self.toast = Some((msg, Instant::now()));
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -490,7 +506,11 @@ impl App {
     /// (matching xterm). Motion is only reported at the level the program asked
     /// for: a drag needs ButtonEvent (`?1002`), free motion needs AnyEvent (`?1003`).
     fn report_mouse(&mut self, kind: MouseKind, button: u8, px: f64, py: f64) -> bool {
-        if self.mods.shift_key() {
+        // A modal (panel / recall overlay) sits on top of the panes and owns the
+        // mouse: clicks and drags there select *its* text. Without this check a
+        // program that left mouse tracking on (vim, htop, less…) would receive
+        // every click "through" the panel, and panel selection never started.
+        if self.mods.shift_key() || self.panel.is_some() || self.overlay.is_some() {
             return false;
         }
         let Some((pane, row, col)) = self.cell_at(px, py) else {
@@ -755,7 +775,8 @@ impl App {
             overlay.draw(&mut buffer, w as usize, h as usize, &mut self.font, &self.theme);
         }
         // A modal text panel (e.g. an AI answer) draws above the overlay.
-        if let Some(panel) = &self.panel {
+        if let Some(panel) = &mut self.panel {
+            panel.fit_height(h as usize, self.font.cell_h);
             panel.draw(&mut buffer, w as usize, h as usize, &mut self.font, &self.theme);
         }
         // Scrollback-search prompt bar along the bottom: `/query   (2/7)`.
@@ -969,6 +990,17 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.report_mouse(kind, 0, px, py) {
                         return;
                     }
+                }
+                // An open panel scrolls itself (wheel up = negative = toward the top),
+                // instead of the terminal hidden behind it.
+                if let Some(panel) = &mut self.panel {
+                    if lines != 0 {
+                        panel.wheel(-lines);
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
                 }
                 // Otherwise scroll our local scrollback viewport (as before).
                 if lines != 0 {
@@ -1415,6 +1447,16 @@ mod tests {
     // Toast placement: a compact box in the top-right corner that moves to the
     // bottom-right when the cursor's row is under it (the reported bug: a
     // full-width bottom bar hid the prompt you were typing on).
+    // Copy feedback: the char count on success (chars, not bytes — Hebrew is
+    // 2 bytes a letter), the reason on failure, a hint when there's no clipboard.
+    #[test]
+    fn copy_toast_reports_success_failure_and_no_clipboard() {
+        assert_eq!(copy_toast("שלום", Some(Ok(()))), "Copied 4 chars");
+        assert_eq!(copy_toast("a", Some(Ok(()))), "Copied 1 char");
+        assert!(copy_toast("a", Some(Err(arboard::Error::ClipboardNotSupported))).starts_with("Copy failed: "));
+        assert_eq!(copy_toast("a", None), "Copy failed: no clipboard available");
+    }
+
     #[test]
     fn toast_sits_top_right_by_default() {
         assert_eq!(toast_rect(800, 600, 200, 40, None), Rect::new(592, 8, 200, 40));
