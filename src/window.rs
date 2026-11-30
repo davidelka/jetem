@@ -1277,17 +1277,23 @@ fn fn_key_number(named: &NamedKey) -> Option<u8> {
     })
 }
 
+/// The control code for Ctrl + a letter (Ctrl-C = 0x03): the letter's low five
+/// bits. On a non-Latin layout the layout's character isn't a Latin letter, so
+/// [`keys::chord_key`] falls back to the key's US position — the way other
+/// terminals keep Ctrl-C/D/R/L working on a Hebrew or Russian layout.
+fn ctrl_byte(logical: &Key, physical: winit::keyboard::PhysicalKey) -> Option<u8> {
+    let c = keys::chord_key(logical, physical, true)?.chars().next()?.to_ascii_lowercase();
+    c.is_ascii_alphabetic().then_some((c as u8) & 0x1f)
+}
+
 /// Translate a key press into the bytes a terminal sends to the shell.
 ///
 /// `app_cursor` is the focused pane's DECCKM state — see [`encode_cursor`].
 fn encode_key(event: &KeyEvent, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
     // Ctrl + letter -> control code (Ctrl+C = 0x03, Ctrl+D = 0x04, …).
     if mods.control_key() {
-        if let Key::Character(s) = &event.logical_key {
-            let c = s.chars().next()?.to_ascii_lowercase();
-            if c.is_ascii_alphabetic() {
-                return Some(vec![(c as u8) & 0x1f]);
-            }
+        if let Some(b) = ctrl_byte(&event.logical_key, event.physical_key) {
+            return Some(vec![b]);
         }
     }
 
@@ -1447,6 +1453,20 @@ mod tests {
     // Toast placement: a compact box in the top-right corner that moves to the
     // bottom-right when the cursor's row is under it (the reported bug: a
     // full-width bottom bar hid the prompt you were typing on).
+    // Ctrl + a letter becomes a control code by the key's *position* when the
+    // layout produced a non-ASCII char (Hebrew `ב` sits on the US `c` key), so
+    // Ctrl-C still interrupts and Ctrl-D/R/L still work in a Hebrew layout.
+    #[test]
+    fn ctrl_letter_control_code_survives_hebrew_layout() {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let c = PhysicalKey::Code(KeyCode::KeyC);
+        assert_eq!(ctrl_byte(&Key::Character("c".into()), c), Some(0x03));
+        assert_eq!(ctrl_byte(&Key::Character("ב".into()), c), Some(0x03));
+        assert_eq!(ctrl_byte(&Key::Character("ש".into()), PhysicalKey::Code(KeyCode::KeyA)), Some(0x01));
+        // A non-letter key has no control code.
+        assert_eq!(ctrl_byte(&Key::Character("1".into()), PhysicalKey::Code(KeyCode::Digit1)), None);
+    }
+
     // Copy feedback: the char count on success (chars, not bytes — Hebrew is
     // 2 bytes a letter), the reason on failure, a hint when there's no clipboard.
     #[test]

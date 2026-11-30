@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use winit::event::KeyEvent;
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 /// A built-in action handled in-process by the window (not a plugin command).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
@@ -93,6 +93,45 @@ pub fn key_name(logical: &Key) -> Option<String> {
     })
 }
 
+/// The character a physical key types on a **US QWERTY** keyboard (unshifted).
+/// `KeyCode`s name key *positions* after that layout, whatever layout is active.
+pub fn physical_name(code: KeyCode) -> Option<char> {
+    use KeyCode::*;
+    Some(match code {
+        KeyA => 'a', KeyB => 'b', KeyC => 'c', KeyD => 'd', KeyE => 'e', KeyF => 'f',
+        KeyG => 'g', KeyH => 'h', KeyI => 'i', KeyJ => 'j', KeyK => 'k', KeyL => 'l',
+        KeyM => 'm', KeyN => 'n', KeyO => 'o', KeyP => 'p', KeyQ => 'q', KeyR => 'r',
+        KeyS => 's', KeyT => 't', KeyU => 'u', KeyV => 'v', KeyW => 'w', KeyX => 'x',
+        KeyY => 'y', KeyZ => 'z',
+        Digit0 => '0', Digit1 => '1', Digit2 => '2', Digit3 => '3', Digit4 => '4',
+        Digit5 => '5', Digit6 => '6', Digit7 => '7', Digit8 => '8', Digit9 => '9',
+        Minus => '-', Equal => '=', BracketLeft => '[', BracketRight => ']',
+        Backslash => '\\', Semicolon => ';', Quote => '\'', Backquote => '`',
+        Comma => ',', Period => '.', Slash => '/',
+        _ => return None,
+    })
+}
+
+/// The key part of a chord, with a **non-Latin layout fallback**.
+///
+/// winit reports a key two ways: `logical` — the character the active layout
+/// produces (`ש` on Hebrew) — and `physical` — the key's position (`KeyA`).
+/// Chords are written in Latin (`ctrl+a`, `prefix t`), so on a Hebrew/Russian/…
+/// layout they'd never match. When `fallback` is on and the layout produced a
+/// non-ASCII character, use the key's US-QWERTY position instead. ASCII
+/// characters keep their layout meaning, so Latin layouts (AZERTY, Dvorak)
+/// behave as before — there, `q` on the US `a` position must stay `q`.
+pub fn chord_key(logical: &Key, physical: PhysicalKey, fallback: bool) -> Option<String> {
+    if let (true, Key::Character(s), PhysicalKey::Code(code)) = (fallback, logical, physical) {
+        if !s.is_ascii() {
+            if let Some(c) = physical_name(code) {
+                return Some(c.to_string());
+            }
+        }
+    }
+    key_name(logical)
+}
+
 /// Canonical modifier prefix (`ctrl+`, `ctrl+shift+`, …) in a fixed order so the
 /// same combination always renders identically.
 fn mods_prefix(mods: ModifiersState) -> String {
@@ -113,13 +152,20 @@ fn mods_prefix(mods: ModifiersState) -> String {
 }
 
 /// The canonical global chord a live keypress represents, e.g. `ctrl+shift+c`.
+///
+/// The non-Latin fallback applies only with Ctrl/Alt/Super held: a bare (or
+/// Shift-ed) Hebrew letter is just typing and stays itself.
 pub fn event_global_chord(event: &KeyEvent, mods: ModifiersState) -> Option<String> {
-    Some(format!("{}{}", mods_prefix(mods), key_name(&event.logical_key)?))
+    let fallback = mods.control_key() || mods.alt_key() || mods.super_key();
+    let key = chord_key(&event.logical_key, event.physical_key, fallback)?;
+    Some(format!("{}{}", mods_prefix(mods), key))
 }
 
 /// The canonical prefixed chord a post-prefix keypress represents, e.g. `prefix r`.
+/// The key after the prefix is always a command, so the fallback always applies
+/// (`Ctrl-A` then the `t` key works even though Hebrew types `א` there).
 pub fn event_prefixed_chord(event: &KeyEvent) -> Option<String> {
-    Some(format!("prefix {}", key_name(&event.logical_key)?))
+    Some(format!("prefix {}", chord_key(&event.logical_key, event.physical_key, true)?))
 }
 
 /// Normalize a config-file chord string to canonical form. Accepts either
@@ -236,6 +282,45 @@ fn keys_path() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::keyboard::{KeyCode, PhysicalKey};
+
+    fn ch(s: &str) -> Key {
+        Key::Character(s.into())
+    }
+
+    // Non-Latin layouts: the layout's character is Hebrew, so fall back to
+    // where the key sits on a US keyboard.
+    #[test]
+    fn hebrew_char_falls_back_to_physical_key() {
+        let k = chord_key(&ch("ש"), PhysicalKey::Code(KeyCode::KeyA), true);
+        assert_eq!(k.as_deref(), Some("a"));
+        let k = chord_key(&ch("א"), PhysicalKey::Code(KeyCode::KeyT), true);
+        assert_eq!(k.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn ascii_chars_keep_their_layout_meaning() {
+        // English: unchanged.
+        assert_eq!(chord_key(&ch("a"), PhysicalKey::Code(KeyCode::KeyA), true).as_deref(), Some("a"));
+        // AZERTY: `q` sits on the US `a` position — it must stay `q`, or Ctrl-Q
+        // would turn into the prefix for French users.
+        assert_eq!(chord_key(&ch("q"), PhysicalKey::Code(KeyCode::KeyA), true).as_deref(), Some("q"));
+    }
+
+    #[test]
+    fn fallback_off_keeps_the_layout_char() {
+        // Plain typing (no Ctrl/Alt/Super, no prefix): Hebrew stays Hebrew.
+        assert_eq!(chord_key(&ch("ש"), PhysicalKey::Code(KeyCode::KeyA), false).as_deref(), Some("ש"));
+    }
+
+    #[test]
+    fn physical_names_cover_letters_digits_and_punctuation() {
+        assert_eq!(physical_name(KeyCode::KeyZ), Some('z'));
+        assert_eq!(physical_name(KeyCode::Digit7), Some('7'));
+        assert_eq!(physical_name(KeyCode::Slash), Some('/'));
+        assert_eq!(physical_name(KeyCode::Backslash), Some('\\'));
+        assert_eq!(physical_name(KeyCode::F1), None);
+    }
 
     #[test]
     fn canonicalizes_modifier_order_and_case() {
