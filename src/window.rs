@@ -112,6 +112,8 @@ pub struct App {
     /// Scrollback text search (`Ctrl-A /`), when active: captures input, tints
     /// matches in the focused pane, and shows a prompt bar. Searches `focused`.
     search: Option<Search>,
+    /// In-process output highlighter (`~/.config/jetem/highlight.*`), if any.
+    highlight: Option<crate::highlight::HighlightCache>,
     /// A modal text panel (e.g. an AI answer), when open.
     panel: Option<TextPanel>,
     /// A transient toast message from `host/notify` and when it was shown.
@@ -169,6 +171,7 @@ impl App {
             pending_prefix: false,
             overlay: None,
             search: None,
+            highlight: crate::highlight::load(),
             panel: None,
             toast: None,
             selection: None,
@@ -761,6 +764,7 @@ impl App {
                 focused,
                 sel,
                 search,
+                self.highlight.as_mut(),
                 &self.theme,
             );
         }
