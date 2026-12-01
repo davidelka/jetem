@@ -1,0 +1,22 @@
+# jetem output highlighter compiled to WebAssembly. Build + install:
+#   cargo build --release --target wasm32-unknown-unknown \
+#       --manifest-path examples/highlight-wasm/Cargo.toml
+#   cp examples/highlight-wasm/target/wasm32-unknown-unknown/release/highlight.wasm \
+#       ~/.config/jetem/highlight.wasm
+[package]
+name = "highlight"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]   # a .wasm module with exported functions, no main()
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
+
+[profile.release]
+opt-level = "s"   # small module
+lto = true
+
+# Standalone: not part of jetem's own build.
+[workspace]

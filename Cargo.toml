@@ -13,4 +13,5 @@ serde_json = "1.0.150"
 softbuffer = "0.4.8"
 toml = "1.1.2"
 vte = "0.15.0"
+wasmtime = { version = "43.0.2", default-features = false, features = ["anyhow", "cranelift", "runtime", "std", "wat"] }
 winit = "0.30.13"
