@@ -16,6 +16,8 @@
 
 use std::collections::HashMap;
 
+mod rhai_host;
+
 pub type Rgb = (u8, u8, u8);
 
 /// One colored run within a line, in **cell columns** (= char indices of the
@@ -77,7 +79,17 @@ impl HighlightCache {
 /// branch adds its own file type here; with no engine compiled in (or no
 /// file present), there is simply no highlighting.
 pub fn load() -> Option<HighlightCache> {
-    None
+    let path = crate::config::config_dir()?.join("highlight.rhai");
+    if !path.exists() {
+        return None;
+    }
+    match rhai_host::RhaiHighlighter::from_file(&path) {
+        Ok(h) => Some(HighlightCache::new(Box::new(h))),
+        Err(e) => {
+            eprintln!("jetem: {}: {e}", path.display());
+            None
+        }
+    }
 }
 
 /// The behavior every engine's example plugin must show, so the Rhai and WASM
