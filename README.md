@@ -80,12 +80,16 @@ Plugins are opt-in. Copy [`examples/plugins.toml`](examples/plugins.toml) to
 
 The `ai.py` plugin needs the Claude Agent SDK plus a logged-in `claude` CLI (no API
 key). Most distributions mark the system Python as externally managed (PEP 668), so
-`pip install` is refused and there's no distro package — give the plugin its own venv:
+`pip install` is refused and there's no distro package — give the plugin its own venv
+(with [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-python3 -m venv ~/.config/jetem/venv
-~/.config/jetem/venv/bin/pip install claude-agent-sdk
+uv venv ~/.config/jetem/venv
+uv pip install --python ~/.config/jetem/venv/bin/python claude-agent-sdk
 ```
+
+A venv is tied to the Python version it was built with: after a system Python upgrade
+(e.g. 3.12 → 3.14) the plugin reports the SDK as missing — re-run both commands.
 
 then point its `plugins.toml` entry at that interpreter (each plugin names its own):
 

@@ -16,8 +16,8 @@ command = "python3 /home/david/projects/jetem/examples/plugins/oops.py"
 #
 # Note the interpreter: the SDK can't be pip-installed into a PEP 668 system
 # Python (Debian/Ubuntu), so it lives in its own venv —
-#     python3 -m venv ~/.config/jetem/venv
-#     ~/.config/jetem/venv/bin/pip install claude-agent-sdk
+#     uv venv ~/.config/jetem/venv
+#     uv pip install --python ~/.config/jetem/venv/bin/python claude-agent-sdk
 # and the plugin runs under that venv's python. Every plugin names its own
 # interpreter, so this affects nothing else.
 # [[plugin]]

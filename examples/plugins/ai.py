@@ -8,7 +8,7 @@ only a failure explainer). Ctrl-A c translates a natural-language request into a
 shell command. Ctrl-A m picks the model (opus / sonnet / haiku / fable); the
 default is JETEM_AI_MODEL or opus.
 
-Backend: the **Claude Agent SDK** (`pip install claude-agent-sdk`). It drives
+Backend: the **Claude Agent SDK** (`claude-agent-sdk` on PyPI). It drives
 your already-logged-in `claude` CLI subscription — no API key. We keep exactly
 **one** persistent node (a single `ClaudeSDKClient` session) alive on a
 background asyncio loop and pre-warm it at load, so questions answer at model
@@ -21,10 +21,13 @@ just reports how to install it, rather than crashing.
 Installing the SDK: many distributions (Debian/Ubuntu included) mark the system
 Python as "externally managed" (PEP 668), so a plain `pip install` is refused and
 there is no distro package for this — it lives on PyPI only. Give the plugin its
-own virtualenv and point plugins.toml at that interpreter:
+own virtualenv (built with uv) and point plugins.toml at that interpreter:
 
-    python3 -m venv ~/.config/jetem/venv
-    ~/.config/jetem/venv/bin/pip install claude-agent-sdk
+    uv venv ~/.config/jetem/venv
+    uv pip install --python ~/.config/jetem/venv/bin/python claude-agent-sdk
+
+A venv is tied to the Python it was built with; after a system Python upgrade
+the SDK looks missing again — re-run both commands to rebuild it.
 
 Enable via ~/.config/jetem/plugins.toml — note the interpreter is the venv's:
     [[plugin]]
@@ -222,9 +225,10 @@ def ask_node(text):
         # recipe that actually works instead.
         return (
             "(the Claude Agent SDK isn't installed. Run:\n"
-            "    python3 -m venv ~/.config/jetem/venv\n"
-            "    ~/.config/jetem/venv/bin/pip install claude-agent-sdk\n"
-            "then point this plugin's plugins.toml command at\n"
+            "    uv venv ~/.config/jetem/venv\n"
+            "    uv pip install --python ~/.config/jetem/venv/bin/python claude-agent-sdk\n"
+            "(also the fix after a system Python upgrade), then point\n"
+            "this plugin's plugins.toml command at "
             "~/.config/jetem/venv/bin/python — see the README.)"
         )
     try:
