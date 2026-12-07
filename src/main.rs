@@ -12,6 +12,7 @@ mod cell;
 mod config;
 mod font;
 mod grid;
+mod highlight;
 mod keys;
 mod layout;
 mod pane;

@@ -65,6 +65,7 @@ pub fn paint(
     focused: bool,
     sel: Option<&Selection>,
     search: Option<&crate::search::Search>,
+    mut highlight: Option<&mut crate::highlight::HighlightCache>,
     theme: &Theme,
 ) {
     let (cw, ch_, base) = (font.cell_w, font.cell_h, font.baseline);
@@ -80,10 +81,26 @@ pub fn paint(
     let show_cursor = focused && grid.view_offset() == 0 && grid.cursor_visible();
 
     for row in 0..grid.rows {
+        // In-process highlighter (see highlight.rs): turn this row's spans
+        // into a per-column color override. Only the plugin's *opinion* —
+        // applied below to default-colored cells only.
+        let mut tint: Vec<Option<Rgb>> = vec![None; grid.cols];
+        if let Some(hl) = highlight.as_deref_mut() {
+            let text: String = (0..grid.cols).map(|c| grid.visible_cell(row, c).ch).collect();
+            for span in hl.spans(text.trim_end()) {
+                for t in &mut tint[span.start..span.end] {
+                    *t = Some(span.fg);
+                }
+            }
+        }
+
         for col in 0..grid.cols {
             let cell = grid.visible_cell(row, col);
             let bold = cell.attrs & attr::BOLD != 0;
-            let mut fg = resolve(cell.fg, fg_default, palette);
+            let mut fg = match tint[col] {
+                Some(rgb) if cell.fg == Color::Default => rgb,
+                _ => resolve(cell.fg, fg_default, palette),
+            };
             let mut bg = resolve(cell.bg, bg_default, palette);
 
             // Bold + a base ANSI color (0–7) conventionally renders bright (8–15).
