@@ -38,7 +38,7 @@ window  ◄── render(grid) ◄── parser(vte) ◄── PTY master ◄─
 - Input path (event loop): winit key event → `encode_key` → bytes → PTY writer → shell.
 - No local echo: we send a keypress, the **shell echoes it back**, and the round trip draws it.
 
-## Plugin model (out-of-process tier BUILT at M10; in-process tier later)
+## Plugin model (out-of-process tier BUILT at M10; in-process tier started at M22 — Rhai)
 
 **Capability surface** a plugin can use: (1) **panels** — own a window region, run a real
 program *or* custom-draw; (2) **commands + keybindings**; (3) **services** (AI, history);
@@ -98,6 +98,7 @@ at **M8** (first time there's >1 region) — not earlier, to avoid a one-impleme
 | `block.rs` | OSC 133 command blocks + JSONL history (`BlockTracker`); base64 command decode. |
 | `recall.rs` | `Ctrl-A r` recall overlay (searchable history). |
 | `search.rs` | `Ctrl-A /` scrollback text search: pure `Search` (query/matches/step/hit); highlights painted by `render`, driven by `Grid::all_lines_text`/`scroll_to_line`. |
+| `highlight/` | **In-process plugin tier** (M22). `mod.rs`: `Highlighter` trait (`highlight(line) -> Vec<Span>`, char columns), `HighlightCache` (per-line-text cache, clamps spans), `load()` from `~/.config/jetem/highlight.rhai`, shared `conformance` tests. `rhai_host.rs`: Rhai engine — compiles the script once, calls `highlight(line)`, registers a regex `find_all()` host fn (byte→char columns), `set_max_operations` sandbox. Applied in `render::paint` to default-fg cells only; never mutates the grid. |
 | `panel.rs` | `TextPanel` — modal scrollable panel: wrapped text (`host/showPanel`), an aligned zebra-striped table (`host/showTable`), **or** a foldable tree (`host/showTree`); mark/copy, TSV copy for tables, arrow-key fold nav for trees. |
 | `selection.rs` | Mouse text selection + extraction. |
 | `plugin.rs` | **Plugin host**: JSON-RPC transport, `Registry` (chord→command→plugin), `Plugin` process. |
@@ -106,7 +107,7 @@ at **M8** (first time there's >1 region) — not earlier, to avoid a one-impleme
 | `keys.rs` | **Configurable keybindings**: `Chord` canonicalization, `CoreAction` enum + defaults, `KeyConfig` loaded from `~/.config/jetem/keys.toml`. Feeds the unified binding table in `plugin::Registry`. |
 | `window.rs` | winit `App`: compositor over panes, input/keys, prefix dispatch, host actions, toast, redraw. |
 
-Crates: `portable-pty`, `vte`, `winit` 0.30, `softbuffer` 0.4, `fontdue`, `serde`/`serde_json`, `toml`, `arboard`, `anyhow`.
+Crates: `portable-pty`, `vte`, `winit` 0.30, `softbuffer` 0.4, `fontdue`, `serde`/`serde_json`, `toml`, `arboard`, `anyhow`, `rhai` + `regex` (highlighter).
 Initial **80×24** (resizable); default primary font DejaVu Sans Mono + fallback chain (FreeMono/Noto Hebrew), all overridable via `~/.config/jetem/font.toml`; display target **X11** (Wayland via arboard feature).
 
 **Multiplexing is a plugin** (`examples/plugins/mux.py`) — core no longer hardcodes the split/focus/close keys. Plugins are opt-in via `plugins.toml`; the zsh integration auto-injects (no manual source).
@@ -148,9 +149,10 @@ app_cursor)` is unit-testable, with `encode_cursor` (CSI ⇄ SS3 by DECCKM) and 
 `ansi.rs` (`SS3`/`CSI`, tilde numbers, the F-key tables with the historic 16/22 gaps);
 `keys.rs::key_name` learned `delete`/`insert`/`f1`–`f12` so they're bindable too.
 **M21 (done): resize reflow.** Bug from dogfooding: shrinking the window destroyed everything past the new edge (`Grid::resize` copied only the overlap), so widening back showed a column of first letters; shrinking the height also dropped the bottom rows (cursor + latest output). Fix: each row carries a **soft-wrap flag** (`Grid::wrapped`, and `Line{cells, wrapped}` in scrollback) set in `print` when a deferred wrap fires and kept in sync by scroll/erase/region ops. `Grid::reflow_resize` joins rows into logical lines across scrollback + screen, re-wraps at the new width, maps the cursor by (logical line, offset) incl. pending-wrap, and splits the result into scrollback + screen (height shrink archives the top, grow pulls it back). `Screen::resize` reflows **primary only**; the alt screen keeps truncating `resize` (its app repaints on SIGWINCH). Known limit: an OSC 133 command-start mark taken before a mid-typing resize can go stale.
-Deferred: images (sixel/kitty), inline-in-scrollback rendering, in-process plugin tier (WASM/Rhai), preset-picker UI, RTL/bidi text, font/glyph providers. See `docs/roadmap.md`.
+**M22 (done): in-process plugin tier — output highlighter (Rhai).** Plugin code that runs *inside* jetem, for hot paths a JSON-RPC round trip can't serve (every visible line, every frame). One trait, `Highlighter`, in `src/highlight/`; render-time only (recolors default-fg cells, program colors win), cached by line text so the engine runs once per distinct line. Engine = **Rhai** (`rhai_host.rs`): user script `~/.config/jetem/highlight.rhai` (example `examples/highlight/errors.rhai`: error/failed red, warning yellow, paths cyan) defines `fn highlight(line)` returning `[#{start,end,color}]`; jetem registers `find_all(text, regex)`; `set_max_operations` stops runaway scripts. Rhai gotchas worth remembering: script fns can't see outer vars (constants via `global::`), args are by value (mutate via method-call `this`). Built twice to compare: the **WASM** version (wasmtime, raw linear-memory ABI, fuel, no imports; guest crate `examples/highlight-wasm/`) lives unmerged on branch `inproc-wasm` — Rhai chosen for main (cheap to write/build; WASM's isolation + any-language plugins matter once plugins are distributed). Both share `highlight::conformance` tests.
+Deferred: images (sixel/kitty), inline-in-scrollback rendering, custom-draw panels / glyph providers on the in-process tier (WASM if needed — see `inproc-wasm`), preset-picker UI, RTL/bidi text, font/glyph providers. See `docs/roadmap.md`.
 
-**Repo:** public on GitHub at https://github.com/davidelka/jetem (`main`, ssh remote `origin`). Renamed from "terminal" → "jetem". 125 unit tests passing.
+**Repo:** public on GitHub at https://github.com/davidelka/jetem (`main`, ssh remote `origin`). Renamed from "terminal" → "jetem". 131 unit tests passing.
 
 ## Working conventions
 
@@ -164,7 +166,7 @@ Deferred: images (sixel/kitty), inline-in-scrollback rendering, in-process plugi
   versions; grep `~/.cargo/registry/src/...` rather than guessing).
 - **Milestone-based commits**, only when asked. End commit messages with the
   `Co-Authored-By: Claude Opus 4.8 (1M context)` trailer. Currently committing to `main`.
-- Keep unit tests green (`cargo test`; 125 passing). Add tests for grid/parser/panel/theme/config logic.
+- Keep unit tests green (`cargo test`; 131 passing). Add tests for grid/parser/panel/theme/config logic.
 
 ## Build / test / run
 
